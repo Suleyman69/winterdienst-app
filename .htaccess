@@ -1,0 +1,26 @@
+# Winterdienst Pro – Apache (netcup Webhosting). Nur in einen EIGENEN Ordner / eine eigene Subdomain legen.
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteCond %{HTTPS} !=on
+  RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+</IfModule>
+
+AddType application/manifest+json .webmanifest
+AddType font/ttf .ttf
+AddType text/javascript .js
+
+<IfModule mod_headers.c>
+  Header set X-Robots-Tag "noindex, nofollow"
+  Header set X-Content-Type-Options "nosniff"
+  Header set Referrer-Policy "no-referrer"
+  Header set X-Frame-Options "DENY"
+  <FilesMatch "^(sw\.js|index\.html|manifest\.webmanifest)$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
+
+# Zugriffsschutz: empfohlen über das WCP/Plesk ("Passwortgeschützte Verzeichnisse").
+# Betriebliche Daten (Stammdaten, Fotos) gehören NIE auf den Server.

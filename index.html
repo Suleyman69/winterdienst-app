@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#16334e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Winterdienst">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Winterdienst Pro</title>
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top"><div class="row"><button id="homeBtn" class="fix" aria-label="Zur Startseite">☰ Start</button><h1 id="title">Winterdienst Pro</h1><span id="badge" class="badge fix"></span></div></header>
+<main>
+<div id="alerts"></div>
+<div id="view"><section>Wird geladen …</section></div>
+</main>
+<aside id="dock" hidden></aside>
+<div id="modal" hidden></div>
+<input class="offscreen" type="file" id="cameraInput" accept="image/*" capture="environment" tabindex="-1">
+<input class="offscreen" type="file" id="libraryInput" accept="image/*" multiple tabindex="-1">
+<script src="vendor/fflate.min.js"></script>
+<script src="vendor/jspdf.umd.min.js"></script>
+<script src="js/core.js"></script>
+<script src="js/db.js"></script>
+<script src="js/zip.js"></script>
+<script src="js/xlsx.js"></script>
+<script src="js/pdf.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1337 @@
+/* Winterdienst Pro – Oberfläche und Ablauf. */
+(function () {
+  'use strict';
+  const C = window.Core;
+  const VERSION = '1.0.0';
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const clone = o => JSON.parse(JSON.stringify(o));
+
+  const CHECKS = [
+    'Pünktlich am Einsatzort erscheinen', 'Beim Fahrdienstleiter anmelden', 'Schicht in AEP-W2 anmelden',
+    'Auftragsbemerkungen prüfen', 'Sicherungsmaßnahmen gemäß Auftrag bestätigt',
+    'Fertigstellung melden und verfügbar bleiben', 'Schicht ordnungsgemäß beenden',
+  ];
+  const LEITSTELLE = '0203 30171400';
+  const SAFETY = 'Die App ersetzt keine betriebliche Anmeldung, Sicherungsmaßnahme oder Freigabe.';
+
+  const mode = localStorage.getItem('wdpro-mode') === 'einsatz' ? 'einsatz' : 'test';
+  const TEST = mode === 'test';
+  const JOURNAL = 'wdpro-journal-' + mode;
+
+  const S = {
+    db: null, tours: [], defaults: {}, logo: '', settings: { navApp: 'web' }, einsaetze: [],
+    activeId: null, e: null, photos: [], view: 'home', tab: 'arbeit', draft: null,
+    queue: Promise.resolve(), busy: 0, urls: [], photoCtx: null, tourEdit: null,
+  };
+
+  /* ---------- Meldungen und Dialoge ---------- */
+
+  function alertBar(msg, kind = 'err', ms = 0) {
+    const d = document.createElement('div');
+    d.className = kind;
+    d.textContent = msg;
+    d.setAttribute('role', 'alert');
+    d.onclick = () => d.remove();
+    $('alerts').append(d);
+    if (ms) setTimeout(() => d.remove(), ms);
+    return d;
+  }
+  const toast = msg => alertBar(msg, 'ok', 3500);
+
+  function closeModal() {
+    $('modal').hidden = true;
+    $('modal').replaceChildren();
+    document.body.style.overflow = '';
+  }
+  function openModal(html) {
+    const m = $('modal');
+    m.innerHTML = `<div class="box" role="dialog" aria-modal="true">${html}</div>`;
+    m.hidden = false;
+    document.body.style.overflow = 'hidden';
+    return m.firstElementChild;
+  }
+  function ask(title, text, okLabel = 'Ja', cancelLabel = 'Abbrechen', okClass = 'primary') {
+    return new Promise(resolve => {
+      const box = openModal(`<h2>${esc(title)}</h2><p style="white-space:pre-line">${esc(text)}</p>
+        <button class="${okClass} wide huge" id="mOk">${esc(okLabel)}</button>
+        ${cancelLabel ? `<button class="wide" id="mNo">${esc(cancelLabel)}</button>` : ''}`);
+      box.querySelector('#mOk').onclick = () => { closeModal(); resolve(true); };
+      const no = box.querySelector('#mNo');
+      if (no) no.onclick = () => { closeModal(); resolve(false); };
+    });
+  }
+  const info = (title, text) => ask(title, text, 'OK', '');
+
+  /* ---------- Speichern ---------- */
+
+  function journalWrite(e) {
+    try { localStorage.setItem(JOURNAL, JSON.stringify(e)); return true; }
+    catch (err) { return false; }
+  }
+
+  /* Erst synchron ins Journal, danach in die Datenbank (Reihenfolge bleibt erhalten). */
+  function persist(e = S.e) {
+    e.updatedAt = Date.now();
+    const journalOk = journalWrite(e);
+    const snap = clone(e);
+    const done = S.queue.then(() => S.db.put('einsaetze', snap)).then(() => true).catch(err => {
+      console.error(err);
+      alertBar('ACHTUNG: Speichern in der Datenbank fehlgeschlagen! Speicherplatz prüfen und sofort Datensicherung erstellen. ' + (err?.message || ''));
+      return false;
+    });
+    S.queue = done;
+    const i = S.einsaetze.findIndex(x => x.id === e.id);
+    if (i >= 0) S.einsaetze[i] = e; else S.einsaetze.push(e);
+    return { journalOk, done };
+  }
+
+  const setMeta = (key, value, db = S.db) => db.put('meta', { key, value });
+  const getMeta = async (key, db = S.db) => (await db.get('meta', key))?.value;
+
+  const log = (e, text) => e.log.push({ at: Date.now(), text });
+
+  /* ---------- Zugriffshilfen ---------- */
+
+  const stop = () => S.e.stops[S.e.currentIndex];
+  const emptyRecord = () => ({
+    uhrzeit: '', datum: '', angekommenAt: null, geraeumt: false, gestreut: false, kontrolliert: false,
+    notiz: '', done: false, doneAt: null, aep: false, aepAt: null, history: [],
+  });
+  const record = id => (S.e.records[id] ||= emptyRecord());
+  const shown = () => (S.draft && S.draft.buId === stop().id ? S.draft.rec : record(stop().id));
+  const photosOf = (buId, kind, all = false) => S.photos
+    .filter(p => p.buId === buId && (!kind || p.kind === kind) && (all || !p.removedAt))
+    .sort((a, b) => a.addedAt - b.addedAt);
+  const closed = () => S.e.status !== 'aktiv';
+
+  /* ---------- Grundgerüst ---------- */
+
+  function chrome() {
+    const top = $('top');
+    top.className = TEST ? 'test' : '';
+    $('badge').textContent = TEST ? 'TESTMODUS' : 'EINSATZ';
+    $('title').textContent = S.view === 'work' && S.e ? `Tour ${S.e.tourNr} · ${C.deDate(S.e.datum)}` : 'Winterdienst Pro';
+  }
+
+  function render(scrollTop = false) {
+    S.urls.forEach(u => URL.revokeObjectURL(u));
+    S.urls = [];
+    chrome();
+    $('dock').hidden = true;
+    document.body.classList.remove('has-dock');
+    const views = { home, form, work, tours, tour, backup, help };
+    views[S.view]();
+    if (scrollTop) window.scrollTo(0, 0);
+  }
+
+  function go(view) {
+    S.view = view;
+    S.draft = null;
+    closeModal();
+    render(true);
+  }
+
+  const blobUrl = b => { const u = URL.createObjectURL(b); S.urls.push(u); return u; };
+
+  /* ---------- Startseite ---------- */
+
+  function home() {
+    const active = S.einsaetze.find(x => x.id === S.activeId && x.status === 'aktiv');
+    const list = [...S.einsaetze].sort((a, b) => (b.datum + b.createdAt).localeCompare(a.datum + a.createdAt));
+    $('view').innerHTML = `
+      <section>
+        <div class="row">
+          <button data-a="mode" data-m="test" class="huge ${TEST ? 'primary' : ''}">Testmodus</button>
+          <button data-a="mode" data-m="einsatz" class="huge ${TEST ? '' : 'good'}">Einsatzmodus</button>
+        </div>
+        <p class="${TEST ? 'note' : 'ok'}">${TEST
+        ? '<b>TESTMODUS:</b> nur zum Ausprobieren. Eigener Datenspeicher, PDF und ZIP sind als TEST gekennzeichnet.'
+        : '<b>EINSATZMODUS:</b> echte Dokumentation. Nur tatsächliche Zeiten und Leistungen erfassen.'}</p>
+      </section>
+      ${!S.tours.length ? `<section><h2>Zuerst: Stammdaten laden</h2>
+        <p>Datei <b>Winterdienst_Stammdaten.json</b> (empfohlen) oder die Excel-Datei auswählen.</p>
+        <label class="filebtn primary wide huge">Datei auswählen<input type="file" data-c="import" accept=".json,.xlsx"></label></section>` : ''}
+      <section>
+        ${active ? `<button class="primary wide huge" data-a="open" data-id="${esc(active.id)}">▶ Einsatz fortsetzen: Tour ${esc(active.tourNr)} · ${C.deDate(active.datum)}</button>` : ''}
+        <button class="${active ? '' : 'primary'} wide huge" data-a="new" ${S.tours.length ? '' : 'disabled'}>＋ Neuer Einsatz</button>
+      </section>
+      <section><h2>${TEST ? 'Test-Einsätze' : 'Einsatzarchiv'}</h2>
+        ${list.length ? list.map(x => {
+          const c = C.counts(x);
+          return `<button class="item" data-a="open" data-id="${esc(x.id)}"><b>${C.deDate(x.datum)} · Tour ${esc(x.tourNr)} ${esc(x.tourName)}</b><br>
+            <small>${c.done}/${c.total} abgeschlossen · ${x.status === 'aktiv' ? 'offen' : 'beendet'} · ${esc(x.auftragsnummer || 'ohne Auftragsnr.')} · ${esc(x.id)}</small></button>`;
+        }).join('') : '<p class="muted">Noch keine Einsätze.</p>'}
+      </section>
+      <section class="stack">
+        <button data-a="view" data-v="tours">Touren &amp; Stammdaten (${S.tours.length})</button>
+        <button data-a="view" data-v="backup">Datensicherung</button>
+        <button data-a="view" data-v="help">Einstellungen &amp; Hilfe</button>
+        ${TEST ? '<button class="danger" data-a="resetTest">Testdaten vollständig zurücksetzen</button>' : ''}
+        <small id="offline">Offline-Status wird geprüft …</small>
+      </section>
+      <p class="muted" style="padding:0 6px">${SAFETY}</p>`;
+    offlineStatus();
+  }
+
+  async function offlineStatus() {
+    let text = 'Offline NICHT verfügbar (Aufruf über HTTPS erforderlich).';
+    let ok = false;
+    try {
+      if ('serviceWorker' in navigator && window.isSecureContext) {
+        const names = await caches.keys();
+        const name = names.find(n => n === 'wdpro-' + VERSION);
+        const n = name ? (await (await caches.open(name)).keys()).length : 0;
+        ok = n >= 17 && !!navigator.serviceWorker.controller;
+        text = ok ? '✓ Offline bereit – die App startet auch ohne Netz.'
+          : 'Offline wird vorbereitet … App einmal mit Netz öffnen, schließen und erneut öffnen.';
+      }
+    } catch (e) { /* Status bleibt negativ */ }
+    const el = $('offline');
+    if (el) { el.textContent = text; el.className = ok ? 'ok' : 'note'; }
+  }
+
+  async function switchMode(m) {
+    if (m === mode) return;
+    if (S.busy) return info('Bitte warten', 'Es wird noch gespeichert.');
+    if (m === 'einsatz' && !await ask('Einsatzmodus starten?', 'Ab jetzt werden echte Einsatzdaten erfasst. Testdaten bleiben getrennt und erscheinen dort nicht.', 'Einsatzmodus starten', 'Abbrechen', 'good')) return;
+    await S.queue;
+    localStorage.setItem('wdpro-mode', m);
+    location.reload();
+  }
+
+  async function resetTest() {
+    if (!TEST) return;
+    if (!await ask('Testdaten löschen?', 'Alle Test-Einsätze, Test-Fotos und Test-Unterschriften werden gelöscht. Stammdaten und echte Einsätze bleiben unverändert.', 'Testdaten löschen', 'Abbrechen', 'danger')) return;
+    await S.queue;
+    await S.db.clear('einsaetze');
+    await S.db.clear('photos');
+    await S.db.del('meta', 'activeId');
+    localStorage.removeItem(JOURNAL);
+    S.einsaetze = []; S.e = null; S.activeId = null; S.photos = [];
+    render(true);
+    toast('Testdaten gelöscht.');
+  }
+
+  /* ---------- Einsatz anlegen / bearbeiten ---------- */
+
+  const fdlRow = (f = {}) => `<div class="card-row fdl">
+    <label>Fahrdienstleiter / Stelle<input class="fName" value="${esc(f.name)}" placeholder="z. B. Fdl …"></label>
+    <label>Telefon<input class="fTel" type="tel" value="${esc(f.tel)}"></label>
+    <button type="button" data-a="fdlDel">Entfernen</button></div>`;
+
+  const readFdl = () => Array.from(document.querySelectorAll('.fdl'))
+    .map(r => ({ name: r.querySelector('.fName').value.trim(), tel: r.querySelector('.fTel').value.trim() }))
+    .filter(f => f.name || f.tel);
+
+  function defaultDate() {
+    const d = new Date();
+    if (d.getHours() >= 18) d.setDate(d.getDate() + 1);
+    return C.isoDate(d);
+  }
+
+  function form() {
+    const edit = S.formEdit ? S.e : null;
+    const d = S.defaults;
+    const v = edit || {
+      datum: defaultDate(), vorarbeiter: localStorage.getItem('wdpro-vorarbeiter') || d.vorarbeiter || '',
+      mitarbeiter: '', schicht: d.schicht || 'Frühschicht', beginn: d.beginn || '04:00', ende: d.ende || '12:00',
+      leitstelle: d.leitstelle || LEITSTELLE, richtung: 'vor',
+      tourNr: S.tours.some(t => t.nr === '517') ? '517' : S.tours[0]?.nr,
+    };
+    $('view').innerHTML = `<form id="f" autocomplete="off">
+      <section><h2>${edit ? 'Einsatzangaben bearbeiten' : 'Neuer Einsatz'}</h2>
+        <label>Einsatzdatum<input type="date" id="datum" value="${esc(v.datum)}" required></label>
+        <label>BÜ-Tour<select id="tourNr" ${edit ? 'disabled' : ''}>${edit
+        ? `<option value="${esc(v.tourNr)}">Tour ${esc(v.tourNr)} ${esc(v.tourName)}</option>`
+        : S.tours.map(t => `<option value="${esc(t.nr)}" ${t.nr === v.tourNr ? 'selected' : ''}>Tour ${esc(t.nr)} · ${esc(t.name)} (${t.stops.length} BÜ)</option>`).join('')}</select></label>
+        ${edit ? '' : '<label>Richtung<select id="richtung"></select></label>'}
+        <label>Auftragsnummer<input id="auftragsnummer" value="${esc(v.auftragsnummer || '')}"></label>
+        <label>Vorarbeiter<input id="vorarbeiter" value="${esc(v.vorarbeiter)}" required></label>
+        <label>Weitere Mitarbeiter<input id="mitarbeiter" value="${esc(v.mitarbeiter || '')}"></label>
+        <label>Räumfirma<input id="raeumfirma" value="${esc(v.raeumfirma || '')}"></label>
+        <label>AIM Netz<input id="aimNetz" value="${esc(v.aimNetz || '')}"></label>
+        <label>Netzbezirk<input id="netzbezirk" value="${esc(v.netzbezirk || '')}"></label>
+        <label>Schicht<select id="schicht">${['Frühschicht', 'Tagschicht', 'Spätschicht', 'Nachtschicht'].map(s => `<option ${s === v.schicht ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        <div class="row"><label>Beginn (geplant)<input type="time" id="beginn" value="${esc(v.beginn)}"></label>
+        <label>Ende (geplant)<input type="time" id="ende" value="${esc(v.ende)}"></label></div>
+      </section>
+      <section><h2>Fahrdienstleiter</h2>
+        <div class="note">Nummern mit dem <b>aktuellen Sicherungsplan</b> abgleichen.</div>
+        <div id="fdlList">${(v.fdl || []).map(fdlRow).join('')}</div>
+        <button type="button" class="wide" data-a="fdlAdd">＋ Fahrdienstleiter hinzufügen</button>
+        <label class="check"><input type="checkbox" id="saveFdl">Für diese Tour in den Stammdaten merken</label>
+        <label>Winterdienstleitstelle<input type="tel" id="leitstelle" value="${esc(v.leitstelle)}"></label>
+      </section>
+      <button class="primary wide huge" type="submit">${edit ? 'Änderungen speichern' : 'Einsatz starten'}</button>
+      <button type="button" class="wide" data-a="${edit ? 'backWork' : 'view'}" data-v="home">Abbrechen</button>
+    </form>`;
+
+    let autoNr = '';
+    const tourNow = () => S.tours.find(t => t.nr === $('tourNr').value);
+    const fillAuftrag = () => {
+      const t = tourNow();
+      const next = t?.auftraege?.[$('datum').value] || t?.auftragsnummer || '';
+      if (!$('auftragsnummer').value || $('auftragsnummer').value === autoNr) $('auftragsnummer').value = next;
+      autoNr = next;
+    };
+    const fillTour = () => {
+      const t = tourNow();
+      if (!t) return;
+      $('raeumfirma').value = t.raeumfirma || d.raeumfirma || '';
+      $('aimNetz').value = t.aimNetz || '';
+      $('netzbezirk').value = t.netzbezirk || '';
+      $('fdlList').innerHTML = (t.fdl?.length ? t.fdl : [{}]).map(fdlRow).join('');
+      const a = C.city(t.stops[0]?.adresse) || 'erster BÜ';
+      const b = C.city(t.stops[t.stops.length - 1]?.adresse) || 'letzter BÜ';
+      $('richtung').innerHTML = `<option value="vor">Vorwärts: ${esc(a)} → ${esc(b)}</option><option value="rueck">Rückwärts: ${esc(b)} → ${esc(a)}</option>`;
+      fillAuftrag();
+    };
+    if (!edit) {
+      fillTour();
+      $('tourNr').onchange = fillTour;
+      $('datum').onchange = fillAuftrag;
+    }
+    $('f').onsubmit = ev => { ev.preventDefault(); submitForm(); };
+  }
+
+  async function submitForm() {
+    const val = id => $(id).value.trim();
+    const data = {};
+    ['datum', 'auftragsnummer', 'vorarbeiter', 'mitarbeiter', 'raeumfirma', 'aimNetz', 'netzbezirk', 'schicht', 'beginn', 'ende', 'leitstelle']
+      .forEach(k => { data[k] = val(k); });
+    data.fdl = readFdl();
+    const saveFdl = $('saveFdl').checked;
+    const tourNr = val('tourNr');
+    const richtung = $('richtung')?.value;
+    if (!data.datum || !data.vorarbeiter) return info('Angaben fehlen', 'Einsatzdatum und Vorarbeiter sind erforderlich.');
+    const missing = [];
+    if (!data.auftragsnummer) missing.push('Auftragsnummer');
+    if (!data.fdl.some(f => f.tel)) missing.push('Fahrdienstleiter mit Telefonnummer');
+    if (!data.aimNetz) missing.push('AIM Netz');
+    if (!data.netzbezirk) missing.push('Netzbezirk');
+    if (!S.formEdit && missing.length && !await ask('Angaben unvollständig', 'Noch leer:\n• ' + missing.join('\n• ') + '\n\nKann später ergänzt werden.', 'Trotzdem starten', 'Zurück')) return;
+
+    const tourData = S.tours.find(t => t.nr === tourNr);
+    if (saveFdl && tourData) {
+      tourData.fdl = data.fdl;
+      await S.db.put('tours', tourData);
+    }
+    localStorage.setItem('wdpro-vorarbeiter', data.vorarbeiter);
+
+    if (S.formEdit) {
+      const changed = Object.keys(data).filter(k => JSON.stringify(data[k]) !== JSON.stringify(S.e[k] ?? (k === 'fdl' ? [] : '')));
+      if (changed.length) {
+        log(S.e, 'Einsatzangaben geändert: ' + changed.map(k => k === 'fdl' ? 'Fahrdienstleiter' : `${k}: „${S.e[k] || ''}“ → „${data[k]}“`).join('; '));
+        Object.assign(S.e, data);
+        persist();
+      }
+      S.formEdit = false;
+      S.view = 'work';
+      return render(true);
+    }
+
+    const twin = S.einsaetze.find(x => x.tourNr === tourNr && x.datum === data.datum);
+    if (twin && !await ask('Einsatz existiert bereits', `Für Tour ${tourNr} am ${C.deDate(data.datum)} gibt es schon einen Einsatz.`, 'Zusätzlichen Einsatz anlegen', 'Vorhandenen öffnen', 'warnbtn')) {
+      return openEinsatz(twin.id);
+    }
+    if (!tourData || !tourData.stops.length) return info('Keine BÜ', 'Diese Tour enthält keine Bahnübergänge.');
+    const stops = clone(tourData.stops);
+    const e = {
+      id: `${TEST ? 'TEST' : 'E'}-${data.datum.replace(/-/g, '')}-${tourNr}-${C.uid('x').slice(2, 8)}`,
+      mode, createdAt: new Date().toISOString(), updatedAt: Date.now(), status: 'aktiv',
+      tourNr, tourName: tourData.name, sammelstelle: tourData.sammelstelle, ...data, richtung,
+      stops, records: {}, currentIndex: richtung === 'rueck' ? stops.length - 1 : 0,
+      checks: {}, signature: '', signedAt: null, log: [],
+    };
+    log(e, 'Einsatz angelegt');
+    const { done } = persist(e);
+    if (!await done) return;
+    navigator.storage?.persist?.().catch(() => {});
+    await openEinsatz(e.id);
+  }
+
+  async function openEinsatz(id) {
+    const e = S.einsaetze.find(x => x.id === id);
+    if (!e) return;
+    let photos;
+    try { photos = await S.db.photos(id); }
+    catch (err) { photos = []; alertBar('Fotos konnten nicht geladen werden: ' + err.message); }
+    S.e = e;
+    S.photos = photos;
+    S.draft = null;
+    S.view = 'work';
+    S.tab = 'arbeit';
+    if (e.status === 'aktiv') {
+      S.activeId = id;
+      await setMeta('activeId', id).catch(() => {});
+    }
+    closeModal();
+    render(true);
+  }
+
+  /* ---------- Arbeitsansicht ---------- */
+
+  function work() {
+    const e = S.e;
+    const c = C.counts(e);
+    const tabs = [['arbeit', 'Arbeit'], ['liste', 'BÜ-Liste'], ['kontakte', 'Kontakte'], ['abschluss', 'Abschluss']];
+    $('view').innerHTML = `
+      <nav class="tabs">${tabs.map(([k, l]) => `<button data-a="tab" data-t="${k}" class="${S.tab === k ? 'on' : ''}">${l}</button>`).join('')}</nav>
+      ${closed() ? '<div class="note"><b>Einsatz beendet.</b> Zum Korrigieren unter „Abschluss“ wieder öffnen.</div>' : ''}
+      <div id="progressText"><small><b>${c.done} / ${c.total}</b> abgeschlossen${TEST ? ' · TEST' : ''} · ${e.richtung === 'rueck' ? 'Rückwärts' : 'Vorwärts'}</small>
+      <progress max="${c.total}" value="${c.done}"></progress></div>
+      <div id="tabBody"></div>`;
+    ({ arbeit: tabWork, liste: tabList, kontakte: tabContacts, abschluss: tabFinish })[S.tab]();
+  }
+
+  function navLink(s, cls, label, attrs = '') {
+    const url = s ? C.navUrl(s, S.settings.navApp) : '';
+    const target = url.startsWith('https:') ? 'target="_blank" rel="noopener noreferrer"' : '';
+    return url ? `<a class="btn ${cls}" href="${esc(url)}" ${target} ${attrs}>${label}</a>`
+      : `<button class="${cls}" ${attrs || 'disabled'}>${label}</button>`;
+  }
+
+  function photoBlock(kind, s, locked) {
+    const items = photosOf(s.id, kind, true);
+    const live = items.filter(p => !p.removedAt);
+    return `<div class="cat ${live.length ? '' : 'missing'}"><h3 style="margin-top:0">${kind}-Fotos (${live.length})</h3>
+      <div class="photos">${items.map(p => `<button data-a="photo" data-id="${esc(p.id)}" class="${p.removedAt ? 'removed' : ''}">
+        <img alt="${kind}" src="${blobUrl(p.blob)}"><span>${p.removedAt ? 'entfernt' : p.takenAt ? C.hhmm(new Date(p.takenAt)) : '–'}</span></button>`).join('')}</div>
+      <div class="row"><button class="primary" data-a="camera" data-k="${kind}" ${locked ? 'disabled' : ''}>📷 Kamera</button>
+      <button data-a="library" data-k="${kind}" ${locked ? 'disabled' : ''}>Auswählen</button></div></div>`;
+  }
+
+  function tabWork() {
+    const e = S.e;
+    const s = stop();
+    const r = shown();
+    const saved = record(s.id);
+    const correcting = !!S.draft;
+    const locked = closed() || (saved.done && !correcting);
+    const nextI = C.nextOpenIndex(e, e.currentIndex);
+    const dis = locked ? 'disabled' : '';
+    const check = (f, label) => `<label class="check ${r[f] ? 'on' : ''}"><input type="checkbox" data-c="act" data-f="${f}" ${r[f] ? 'checked' : ''} ${dis}>${label}</label>`;
+    const anyPhoto = photosOf(s.id).length;
+
+    $('tabBody').innerHTML = `
+      <section>
+        <div class="kmline">BÜ ${e.currentIndex + 1} von ${e.stops.length} · Strecke ${esc(s.strecke || '–')} · km ${esc(s.km || '–')}${s.bez ? ' · ' + esc(s.bez) : ''}</div>
+        <div class="address">${esc(s.adresse || s.koordText || 'Keine Adresse hinterlegt')}</div>
+        ${saved.done ? `<div class="ok">✓ Abgeschlossen · ${C.deDate(saved.datum || e.datum)} ${esc(saved.uhrzeit)}</div>` : ''}
+        ${correcting ? '<div class="note"><b>Korrektur läuft.</b> Erst „Korrektur speichern“ übernimmt die Änderungen.</div>' : ''}
+        ${navLink(s, 'primary wide huge', '➤ Navigation starten')}
+        <small>${s.lat != null ? 'Koordinaten aus den Stammdaten.' : 'Adresse ist kein bestätigter BÜ-GPS-Punkt.'} Vor Ort abgleichen.</small>
+      </section>
+      <section>
+        <button class="primary wide huge" data-a="arrive" ${dis}>Jetzt angekommen</button>
+        <div class="row"><label>Datum<input type="date" id="rDatum" data-c="when" value="${esc(r.datum || (r.uhrzeit ? e.datum : ''))}" ${dis}></label>
+        <label>Ankunftszeit<input type="time" id="rZeit" data-c="when" value="${esc(r.uhrzeit)}" ${dis}></label></div>
+        ${photoBlock('Vorher', s, closed())}
+        <div class="note">Winterdienst nur nach den geltenden Sicherheitsvorgaben. ${SAFETY} Nur an sicherem Standort fotografieren.</div>
+        ${photoBlock('Nachher', s, closed())}
+        <h3>Tätigkeit</h3>
+        ${check('geraeumt', 'Geräumt')}${check('gestreut', 'Gestreut')}${check('kontrolliert', 'Nur kontrolliert (keine Maßnahme)')}
+        <label>Notiz (optional)<textarea id="rNotiz" data-c="note" rows="2" ${dis}>${esc(r.notiz)}</textarea></label>
+        <label class="check ${saved.aep ? 'on' : ''}"><input type="checkbox" data-c="aep" ${saved.aep ? 'checked' : ''} ${closed() ? 'disabled' : ''}>Fotos in AEP-W2 übermittelt</label>
+        <small>Nur ankreuzen, wenn wirklich übermittelt. Die App überträgt nichts an DB-Systeme.${saved.aepAt ? ' Bestätigt: ' + C.deDateTime(saved.aepAt) : ''}</small>
+        ${anyPhoto ? '<button class="wide" data-a="sharePhotos">Fotos dieses BÜ teilen / sichern</button>' : ''}
+        ${correcting ? `<button class="good wide huge" data-a="saveCorrection">Korrektur speichern</button>
+          <button class="wide" data-a="cancelCorrection">Abbrechen</button>
+          ${saved.done ? '<button class="danger wide" data-a="reopenStop">Als offen markieren</button>' : ''}`
+        : saved.done ? `<button class="warnbtn wide huge" data-a="correct" ${closed() ? 'disabled' : ''}>Korrigieren</button>`
+          : closed() ? '' : navLink(e.stops[nextI], 'good wide huge', nextI === null ? 'BÜ abschließen' : 'Speichern &amp; Navigation', 'data-a="complete"')}
+        <div class="row"><button data-a="step" data-d="-1">‹ Zurück</button><button data-a="step" data-d="1">Weiter ohne Abschluss ›</button></div>
+        ${saved.history.length ? `<details><summary>Änderungsverlauf (${saved.history.length})</summary>${saved.history.map(h =>
+          `<p><small><b>${C.deDateTime(h.at)}</b> · ${esc(h.text)}</small></p>`).join('')}</details>` : ''}
+      </section>`;
+
+    if (!correcting && !closed()) {
+      $('dock').innerHTML = `<div class="inner"><div class="where">${TEST ? 'TEST · ' : ''}BÜ ${e.currentIndex + 1} · km ${esc(s.km)} · ${esc(s.adresse || s.koordText)}</div>
+        <div class="row">${navLink(s, '', 'Navigation')}
+        ${saved.done
+          ? (nextI === null ? '<button class="btn good" data-a="tab" data-t="abschluss">Zum Abschluss</button>' : '<button class="btn good" data-a="nextOpen">Nächster offener BÜ</button>')
+          : navLink(e.stops[nextI], 'good', nextI === null ? 'BÜ abschließen' : 'Speichern &amp; Navigation', 'data-a="complete"')}</div></div>`;
+      $('dock').hidden = false;
+      document.body.classList.add('has-dock');
+    }
+  }
+
+  function tabList() {
+    const e = S.e;
+    $('tabBody').innerHTML = `<section>${e.stops.map((s, i) => {
+      const r = e.records[s.id] || {};
+      const v = photosOf(s.id, 'Vorher').length, n = photosOf(s.id, 'Nachher').length;
+      const what = [r.geraeumt && 'geräumt', r.gestreut && 'gestreut', r.kontrolliert && 'kontrolliert'].filter(Boolean).join(', ');
+      return `<button class="item ${i === e.currentIndex ? 'current' : ''} ${r.done ? 'done' : ''}" data-a="jump" data-i="${i}">
+        <b>${i + 1}. km ${esc(s.km)}</b> · ${r.done ? `✓ ${esc(r.uhrzeit)} ${what}` : 'offen'}<br>${esc(s.adresse || s.koordText)}<br>
+        <small>Fotos: ${v} vorher / ${n} nachher${r.aep ? ' · AEP-W2 ✓' : ''}</small></button>`;
+    }).join('')}</section>`;
+  }
+
+  const telButton = (name, num) => C.telHref(num)
+    ? `<a class="btn tel wide" href="${esc(C.telHref(num))}"><span>${esc(name)}</span><b>${esc(num)}</b></a>`
+    : `<div class="card-row">${esc(name)}: keine Nummer</div>`;
+
+  const checkList = ids => ids.map(i => `<label class="check ${S.e.checks[i] ? 'on' : ''}"><input type="checkbox" data-c="check" data-i="${i}" ${S.e.checks[i] ? 'checked' : ''} ${closed() ? 'disabled' : ''}>${CHECKS[i]}</label>`).join('');
+
+  function tabContacts() {
+    const e = S.e;
+    $('tabBody').innerHTML = `<section><h2>Fahrdienstleiter &amp; Leitstelle</h2>
+      ${e.fdl.length ? e.fdl.map(f => telButton(f.name || 'Fahrdienstleiter', f.tel)).join('') : '<div class="note">Kein Fahrdienstleiter eingetragen – unter „Abschluss → Einsatzangaben bearbeiten“ ergänzen.</div>'}
+      ${telButton('Winterdienstleitstelle', e.leitstelle)}
+      <div class="note">Zuständigen Fdl und Sicherungsmaßnahmen laut aktuellem Sicherungsplan bestätigen. Keine Arbeitsfreigabe durch diese App.</div></section>
+      <section><h2>Vor dem Einsatz</h2>${checkList([0, 1, 2, 3, 4])}</section>
+      <section><h2>Einsatzdaten</h2><p>${[
+        ['Einsatz-ID', e.id], ['Datum', C.deDate(e.datum)], ['Auftragsnummer', e.auftragsnummer], ['Schicht', `${e.schicht} ${e.beginn}–${e.ende}`],
+        ['Vorarbeiter', e.vorarbeiter], ['Mitarbeiter', e.mitarbeiter], ['Räumfirma', e.raeumfirma], ['AIM Netz', e.aimNetz],
+        ['Netzbezirk', e.netzbezirk], ['Tour', `${e.tourNr} ${e.tourName}`],
+      ].map(([k, v]) => `<b>${k}:</b> ${esc(v || '–')}`).join('<br>')}</p></section>`;
+  }
+
+  function tabFinish() {
+    const e = S.e;
+    const open = e.stops.map((s, i) => ({ s, i })).filter(x => !e.records[x.s.id]?.done);
+    const noPhoto = e.stops.map((s, i) => ({ s, i, m: ['Vorher', 'Nachher'].filter(k => !photosOf(s.id, k).length) }))
+      .filter(x => e.records[x.s.id]?.done && x.m.length);
+    const noAep = e.stops.filter(s => e.records[s.id]?.done && !e.records[s.id].aep).length;
+    const changedAfterSign = e.signature && Object.values(e.records).some(r =>
+      (r.doneAt || 0) > e.signedAt || (r.history || []).some(h => h.at > e.signedAt && !h.text.startsWith('AEP')));
+    const jump = x => `<button class="item" data-a="jump" data-i="${x.i}">${x.i + 1}. km ${esc(x.s.km)} · ${esc(x.s.adresse || x.s.koordText)}${x.m ? ` · <b>fehlt: ${x.m.join(', ')}</b>` : ''}</button>`;
+    $('tabBody').innerHTML = `
+      <section><h2>Prüfung</h2>
+        ${open.length ? `<details><summary>⚠ ${open.length} BÜ noch offen</summary>${open.map(jump).join('')}</details>` : '<div class="ok">Alle BÜ abgeschlossen.</div>'}
+        ${noPhoto.length ? `<details><summary>⚠ Fotos fehlen bei ${noPhoto.length} abgeschlossenen BÜ</summary>${noPhoto.map(jump).join('')}</details>` : ''}
+        ${noAep ? `<div class="note">${noAep} abgeschlossene BÜ ohne bestätigte AEP-W2-Übermittlung.</div>` : ''}
+        ${checkList([5, 6])}
+      </section>
+      <section><h2>Unterschrift</h2>
+        ${changedAfterSign ? '<div class="note">Daten wurden nach der Unterschrift geändert – bitte prüfen und ggf. neu unterschreiben.</div>' : ''}
+        <canvas id="sig" width="600" height="180"></canvas>
+        <small id="sigState">${e.signature ? 'Unterschrift gespeichert ' + C.deDateTime(e.signedAt) : 'Mit dem Finger unterschreiben.'}</small>
+        <button class="wide" data-a="sigClear" ${closed() ? 'disabled' : ''}>Unterschrift löschen</button>
+      </section>
+      <section><h2>Nachweise</h2>
+        <button class="primary wide huge" data-a="pdf">A4-PDF: Vorschau, speichern, teilen</button>
+        <button class="wide huge" data-a="zip">Fotos &amp; Protokoll als ZIP</button>
+        <small>${S.photos.filter(p => !p.removedAt).length} Fotos nur auf diesem Gerät. Nach der Schicht ZIP exportieren und in „Dateien“ sichern.${e.zipExportedAt ? ' Letzter ZIP-Export: ' + C.deDateTime(e.zipExportedAt) : ''}</small>
+        <p><small>Die Liste ist bei Verfügbarkeit der AEP-W2 über diese zu erfassen/übermitteln.</small></p>
+      </section>
+      <section class="stack">
+        <button data-a="editEinsatz" ${closed() ? 'disabled' : ''}>Einsatzangaben bearbeiten</button>
+        ${closed() ? '<button class="warnbtn" data-a="reopen">Einsatz wieder öffnen</button>' : '<button class="good huge" data-a="finish">Einsatz beenden</button>'}
+        ${e.log.length ? `<details><summary>Protokoll (${e.log.length})</summary>${[...e.log].reverse().map(h => `<p><small><b>${C.deDateTime(h.at)}</b> · ${esc(h.text)}</small></p>`).join('')}</details>` : ''}
+      </section>`;
+    signaturePad();
+  }
+
+  function signaturePad() {
+    const c = $('sig');
+    const g = c.getContext('2d');
+    if (S.e.signature) {
+      const im = new Image();
+      im.onload = () => g.drawImage(im, 0, 0);
+      im.src = S.e.signature;
+    }
+    if (closed()) return;
+    let drawing = false, moved = false;
+    const pos = ev => {
+      const b = c.getBoundingClientRect();
+      return [(ev.clientX - b.left) * c.width / b.width, (ev.clientY - b.top) * c.height / b.height];
+    };
+    c.onpointerdown = ev => {
+      ev.preventDefault();
+      drawing = true;
+      moved = false;
+      c.setPointerCapture(ev.pointerId);
+      g.lineWidth = 3.5; g.lineCap = 'round'; g.lineJoin = 'round'; g.strokeStyle = '#0b1f4d';
+      g.beginPath();
+      g.moveTo(...pos(ev));
+    };
+    c.onpointermove = ev => {
+      if (!drawing) return;
+      ev.preventDefault();
+      g.lineTo(...pos(ev));
+      g.stroke();
+      moved = true;
+    };
+    c.onpointerup = c.onpointercancel = () => {
+      if (!drawing) return;
+      drawing = false;
+      if (!moved) return;
+      S.e.signature = c.toDataURL('image/png');
+      S.e.signedAt = Date.now();
+      persist();
+      $('sigState').textContent = 'Unterschrift gespeichert ' + C.deDateTime(S.e.signedAt);
+    };
+  }
+
+  /* ---------- Aktionen am BÜ ---------- */
+
+  function changed() { if (!S.draft) persist(); }
+
+  async function arrive() {
+    const r = shown();
+    if (r.uhrzeit && !await ask('Uhrzeit ersetzen?', `Vorhandene Zeit ${r.uhrzeit} durch die aktuelle Uhrzeit ersetzen?`, 'Ersetzen')) return;
+    const now = new Date();
+    const diff = Math.abs(new Date(C.isoDate(now)) - new Date(S.e.datum)) / 864e5;
+    if (!TEST && diff > 1 && !await ask('Datum prüfen', `Der Einsatz ist für den ${C.deDate(S.e.datum)} angelegt, heute ist der ${C.deDate(C.isoDate(now))}. Richtiger Einsatz?`, 'Ja, Zeit erfassen')) return;
+    const old = r.uhrzeit;
+    r.uhrzeit = C.hhmm(now);
+    r.datum = C.isoDate(now);
+    r.angekommenAt = now.getTime();
+    if (!S.draft) log(S.e, `Ankunft BÜ km ${stop().km}: ${r.uhrzeit}${old ? ' (vorher ' + old + ')' : ''}`);
+    changed();
+    render();
+  }
+
+  let completing = false;
+  /* Läuft synchron im Klick, damit iOS die Navigation nicht blockiert. */
+  function complete(ev, confirmed) {
+    const e = S.e;
+    const i = confirmed ? confirmed.index : e.currentIndex;
+    if (completing || i !== e.currentIndex || closed()) return ev.preventDefault();
+    const s = e.stops[i];
+    const r = record(s.id);
+    if (S.busy) { ev.preventDefault(); return info('Bitte warten', 'Ein Foto wird noch gespeichert.'); }
+    if (!confirmed) {
+      r.uhrzeit = $('rZeit').value;
+      r.datum = $('rDatum').value || (r.uhrzeit ? e.datum : '');
+      r.notiz = $('rNotiz').value;
+    }
+    const missing = C.validateRecord(r);
+    if (missing.length) { ev.preventDefault(); persist(); return info('Noch nicht vollständig', 'Bitte erfassen: ' + missing.join(' und ') + '.'); }
+    const nextI = C.nextOpenIndex(e, i);
+    const noPhoto = ['Vorher', 'Nachher'].filter(k => !photosOf(s.id, k).length);
+    if (!confirmed && !r.aep) {
+      ev.preventDefault();
+      persist();
+      const text = noPhoto.length ? `Foto fehlt: ${noPhoto.join(' und ')}.` : 'Fotos sind lokal gespeichert, die AEP-W2-Übermittlung ist noch nicht bestätigt.';
+      const box = openModal(`<h2>${noPhoto.length ? '⚠ Foto fehlt' : 'AEP-W2 offen'}</h2><p>${text}</p>
+        ${navLink(e.stops[nextI], 'good wide huge', nextI === null ? 'Trotzdem abschließen' : 'Trotzdem speichern &amp; Navigation', 'id="mGo"')}
+        <button class="wide" id="mNo">Abbrechen</button>`);
+      box.querySelector('#mGo').onclick = event => complete(event, { index: i });
+      box.querySelector('#mNo').onclick = closeModal;
+      return;
+    }
+    completing = true;
+    r.done = true;
+    r.doneAt = Date.now();
+    log(e, `BÜ km ${s.km} abgeschlossen (${r.uhrzeit})${noPhoto.length ? ' – ohne Foto: ' + noPhoto.join(', ') : ''}`);
+    if (nextI !== null) e.currentIndex = nextI;
+    const { journalOk, done } = persist();
+    /* Ohne Journal keine Navigation, bevor sicher gespeichert ist. */
+    if (!journalOk) ev.preventDefault();
+    /* Kurz warten: der Link darf während des Klicks nicht ersetzt werden.
+       Nicht auf die Datenbank warten – Fehler meldet persist() selbst, das Journal ist schon geschrieben. */
+    setTimeout(() => {
+      completing = false;
+      closeModal();
+      if (nextI === null) S.tab = 'abschluss';
+      render(true);
+      if (nextI === null) {
+        const c = C.counts(e);
+        info('Ende der Reihenfolge', c.open ? `Noch ${c.open} BÜ offen – bitte prüfen.` : 'Alle BÜ sind abgeschlossen. Jetzt unterschreiben, PDF und ZIP erstellen.');
+      } else if (!journalOk) {
+        done.then(ok => ok && toast('Gespeichert. Bitte „Navigation starten“ antippen.'));
+      }
+    }, 150);
+  }
+
+  function reason(title) {
+    return new Promise(resolve => {
+      const box = openModal(`<h2>${esc(title)}</h2><label>Grund der Korrektur<textarea id="mText" rows="3"></textarea></label>
+        <button class="primary wide huge" id="mOk">Speichern</button><button class="wide" id="mNo">Abbrechen</button>`);
+      box.querySelector('#mOk').onclick = () => {
+        const t = box.querySelector('#mText').value.trim();
+        if (!t) return box.querySelector('#mText').focus();
+        closeModal();
+        resolve(t);
+      };
+      box.querySelector('#mNo').onclick = () => { closeModal(); resolve(null); };
+    });
+  }
+
+  async function saveCorrection() {
+    const s = stop();
+    const old = record(s.id);
+    const neu = S.draft.rec;
+    const labels = { datum: 'Datum', uhrzeit: 'Uhrzeit', geraeumt: 'Geräumt', gestreut: 'Gestreut', kontrolliert: 'Kontrolliert', notiz: 'Notiz' };
+    const show = v => v === true ? 'ja' : v === false ? 'nein' : v || '–';
+    const diff = Object.keys(labels).filter(f => old[f] !== neu[f]).map(f => `${labels[f]}: ${show(old[f])} → ${show(neu[f])}`);
+    if (!diff.length) { S.draft = null; return render(); }
+    const missing = C.validateRecord(neu);
+    if (missing.length) return info('Noch nicht vollständig', 'Bitte erfassen: ' + missing.join(' und ') + '.');
+    const why = await reason('Korrektur speichern');
+    if (!why) return;
+    Object.keys(labels).forEach(f => { old[f] = neu[f]; });
+    old.angekommenAt = neu.angekommenAt;
+    const text = `Korrektur (${why}): ${diff.join('; ')}`;
+    old.history.push({ at: Date.now(), text });
+    log(S.e, `BÜ km ${s.km} – ${text}`);
+    S.draft = null;
+    persist();
+    render();
+    toast('Korrektur gespeichert.');
+  }
+
+  async function reopenStop() {
+    const s = stop();
+    const why = await reason('BÜ als offen markieren');
+    if (!why) return;
+    const r = record(s.id);
+    r.done = false;
+    r.history.push({ at: Date.now(), text: 'Wieder geöffnet: ' + why });
+    log(S.e, `BÜ km ${s.km} wieder geöffnet: ${why}`);
+    S.draft = null;
+    persist();
+    render();
+  }
+
+  function setStop(i) {
+    if (i < 0 || i >= S.e.stops.length) return toast('Ende der Liste.');
+    S.draft = null;
+    S.e.currentIndex = i;
+    S.tab = 'arbeit';
+    persist();
+    render(true);
+  }
+
+  /* ---------- Fotos ---------- */
+
+  function pickPhoto(kind, camera) {
+    S.photoCtx = { einsatzId: S.e.id, buId: stop().id, kind, camera };
+    const input = $(camera ? 'cameraInput' : 'libraryInput');
+    input.value = '';
+    S.picking = true;
+    input.click();
+  }
+
+  const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/heic': 'heic', 'image/heif': 'heif', 'image/webp': 'webp' };
+
+  function nameFor(p, e) {
+    const s = e.stops.find(x => x.id === p.buId);
+    return C.photoName({ test: TEST, datum: e.datum, tourNr: e.tourNr, km: s?.km, kind: p.kind, seq: p.seq, ext: p.ext });
+  }
+  const nextSeq = (buId, kind) => Math.max(0, ...photosOf(buId, kind, true).map(p => p.seq)) + 1;
+
+  async function addPhotos(files) {
+    const ctx = S.photoCtx;
+    if (!ctx || !files.length) return;
+    const e = S.einsaetze.find(x => x.id === ctx.einsatzId);
+    if (!e) return;
+    S.busy++;
+    const wait = alertBar('Foto wird gespeichert …', 'note');
+    let ok = 0;
+    try {
+      for (const f of files) {
+        const buffer = await f.arrayBuffer();
+        if (!buffer.byteLength) throw new Error('Leere Datei');
+        const type = f.type || 'image/jpeg';
+        const exif = C.exifDate(buffer);
+        const p = {
+          id: C.uid('foto'), einsatzId: ctx.einsatzId, buId: ctx.buId, kind: ctx.kind,
+          type, ext: EXT[type] || (f.name.split('.').pop() || 'jpg').replace(/\W/g, '').toLowerCase(),
+          size: buffer.byteLength, blob: new Blob([buffer], { type }),
+          takenAt: exif || (ctx.camera ? Date.now() : f.lastModified || null),
+          takenSource: exif ? 'Aufnahmezeit laut Foto (EXIF)' : ctx.camera ? 'Zeitpunkt der Kameraaufnahme in der App' : f.lastModified ? 'Dateizeitstempel (nicht gesichert)' : 'unbekannt',
+          addedAt: Date.now(), origin: ctx.camera ? 'Kamera' : 'Auswahl', removedAt: null,
+        };
+        const same = S.e && S.e.id === ctx.einsatzId;
+        const existing = same ? S.photos : await S.db.photos(ctx.einsatzId);
+        p.seq = Math.max(0, ...existing.filter(x => x.buId === p.buId && x.kind === p.kind).map(x => x.seq)) + 1;
+        p.name = nameFor(p, e);
+        await S.db.put('photos', p);
+        if (same) S.photos.push(p);
+        ok++;
+      }
+      toast(ok === 1 ? `${ctx.kind}-Foto gespeichert.` : `${ok} Fotos gespeichert.`);
+    } catch (err) {
+      console.error(err);
+      alertBar(`Foto NICHT gespeichert (${ok} von ${files.length} gespeichert). Bitte mit der Kamera-App fotografieren und erneut versuchen. ${err?.message || ''}`);
+    } finally {
+      S.busy--;
+      wait.remove();
+      if (S.view === 'work') render();
+    }
+  }
+
+  async function updatePhoto(p, patch, text) {
+    const next = { ...p, ...patch };
+    try { await S.db.put('photos', next); }
+    catch (err) { return alertBar('Änderung am Foto nicht gespeichert: ' + err.message); }
+    Object.assign(p, patch);
+    log(S.e, text);
+    persist();
+    render();
+  }
+
+  function showPhoto(id) {
+    const p = S.photos.find(x => x.id === id);
+    if (!p) return;
+    const other = p.kind === 'Vorher' ? 'Nachher' : 'Vorher';
+    const url = URL.createObjectURL(p.blob);
+    const box = openModal(`<img class="big" src="${url}" alt="${esc(p.kind)}">
+      <p><b>${esc(p.name)}</b><br><small>${p.takenAt ? C.deDateTime(p.takenAt) : 'Zeit unbekannt'} · ${esc(p.takenSource)}<br>
+      Hinzugefügt ${C.deDateTime(p.addedAt)} · ${(p.size / 1048576).toFixed(1)} MB${p.removedAt ? '<br>ENTFERNT ' + C.deDateTime(p.removedAt) : ''}</small></p>
+      <button class="primary wide" id="pShare">Teilen / in „Fotos“ sichern</button>
+      ${closed() ? '' : `${p.removedAt ? '<button class="wide" id="pRestore">Wiederherstellen</button>'
+        : `<button class="wide" id="pMove">Ist ein ${other}-Foto</button><button class="danger wide" id="pDel">Entfernen</button>`}`}
+      <button class="wide" id="pClose">Schließen</button>`);
+    const done = () => { URL.revokeObjectURL(url); closeModal(); };
+    box.querySelector('#pClose').onclick = done;
+    box.querySelector('#pShare').onclick = () => shareFiles([new File([p.blob], p.name, { type: p.type })]);
+    box.querySelector('#pMove')?.addEventListener('click', () => {
+      done();
+      const seq = nextSeq(p.buId, other);
+      const name = nameFor({ ...p, kind: other, seq }, S.e);
+      updatePhoto(p, { kind: other, seq, name }, `Foto ${p.name} → ${name}`);
+    });
+    box.querySelector('#pDel')?.addEventListener('click', async () => {
+      done();
+      if (!await ask('Foto entfernen?', 'Das Foto wird aus der Dokumentation genommen, bleibt aber gespeichert und kann wiederhergestellt werden.', 'Entfernen', 'Abbrechen', 'danger')) return;
+      updatePhoto(p, { removedAt: Date.now() }, 'Foto entfernt: ' + p.name);
+    });
+    box.querySelector('#pRestore')?.addEventListener('click', () => {
+      done();
+      updatePhoto(p, { removedAt: null }, 'Foto wiederhergestellt: ' + p.name);
+    });
+  }
+
+  /* ---------- Teilen, PDF, ZIP ---------- */
+
+  const canShare = files => { try { return !!navigator.canShare?.({ files }); } catch (e) { return false; } };
+
+  function download(file) {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  async function shareFiles(files) {
+    if (!canShare(files)) return files.forEach(download);
+    try { await navigator.share({ files }); }
+    catch (err) { if (err.name !== 'AbortError') alertBar('Teilen fehlgeschlagen: ' + err.message); }
+  }
+
+  /* Datei ist fertig erzeugt, Teilen startet direkt aus dem Klick (iOS-Vorgabe). */
+  function fileDialog(title, file, body = '') {
+    const share = canShare([file]);
+    const box = openModal(`<h2>${esc(title)}</h2><p><b>${esc(file.name)}</b><br><small>${(file.size / 1048576).toFixed(2)} MB</small></p>
+      ${share ? '<button class="primary wide huge" id="fShare">Teilen / In Dateien sichern</button>' : ''}
+      <button class="${share ? '' : 'primary huge'} wide" id="fLoad">Herunterladen</button>
+      ${body}<button class="wide" id="fClose">Schließen</button>`);
+    box.querySelector('#fShare')?.addEventListener('click', () => shareFiles([file]));
+    box.querySelector('#fLoad').onclick = () => download(file);
+    box.querySelector('#fClose').onclick = closeModal;
+    return box;
+  }
+
+  async function makePdf() {
+    const c = C.counts(S.e);
+    if (c.open && !await ask('Offene BÜ', `${c.open} BÜ sind noch offen. Unvollständigen Nachweis erstellen? Offene Zeilen bleiben leer.`, 'Erstellen')) return;
+    try {
+      await S.queue;
+      const pdf = await Pdf.build(S.e, S.logo);
+      const box = fileDialog('A4-Vorschau', new File([pdf.blob], pdf.name, { type: 'application/pdf' }), '<div id="pages"></div>');
+      pdf.preview().forEach(canvas => { canvas.className = 'page'; box.querySelector('#pages').append(canvas); });
+    } catch (err) {
+      console.error(err);
+      alertBar('PDF konnte nicht erstellt werden: ' + err.message);
+    }
+  }
+
+  const folderFor = (e, buId) => {
+    const i = e.stops.findIndex(s => s.id === buId);
+    const s = e.stops[i] || {};
+    return `BU_${C.pad(i + 1)}_Str${C.safeName(s.strecke)}_km${C.safeName(String(s.km).replace(',', '-'))}`;
+  };
+
+  async function makeZip() {
+    const e = S.e;
+    const wait = alertBar('ZIP wird erstellt …', 'note');
+    try {
+      await S.queue;
+      const photos = await S.db.photos(e.id);
+      const csv = [['Datei', 'BÜ', 'Strecke', 'km', 'Adresse', 'Kategorie', 'Aufnahme', 'Zeitquelle', 'Hinzugefügt', 'Status', 'Auftragsnummer', 'Einsatz-ID']];
+      const entries = [];
+      for (const p of photos.sort((a, b) => a.name.localeCompare(b.name))) {
+        const i = e.stops.findIndex(s => s.id === p.buId);
+        const s = e.stops[i] || {};
+        const path = `${p.removedAt ? 'Entfernt' : 'Fotos'}/${folderFor(e, p.buId)}/${p.name}`;
+        entries.push({ name: path, blob: p.blob });
+        csv.push([path, i + 1, s.strecke, s.km, s.adresse || s.koordText, p.kind, C.deDateTime(p.takenAt), p.takenSource, C.deDateTime(p.addedAt), p.removedAt ? 'entfernt' : 'aktiv', e.auftragsnummer, e.id]);
+      }
+      const csvText = '﻿' + csv.map(r => r.map(v => {
+        let t = String(v ?? '');
+        if (/^[=+\-@]/.test(t)) t = "'" + t;
+        return `"${t.replace(/"/g, '""')}"`;
+      }).join(';')).join('\r\n');
+      entries.push({ name: (TEST ? 'TEST_' : '') + 'Fotoliste.csv', blob: new Blob([csvText]) });
+      entries.push({ name: (TEST ? 'TEST_' : '') + 'Protokoll.json', blob: new Blob([JSON.stringify(e, null, 2)]) });
+      const pdf = await Pdf.build(e, S.logo);
+      entries.push({ name: pdf.name, blob: pdf.blob });
+      const blob = await Zip.make(entries);
+      e.zipExportedAt = Date.now();
+      persist();
+      render();
+      fileDialog('ZIP fertig', new File([blob], `${TEST ? 'TEST_' : ''}${e.datum}_Tour${C.safeName(e.tourNr)}_Fotos.zip`, { type: 'application/zip' }),
+        `<p>${photos.length} Fotos, PDF und Protokoll enthalten.</p>`);
+    } catch (err) {
+      console.error(err);
+      alertBar('ZIP fehlgeschlagen: ' + err.message + ' – Einzelfotos über das Vorschaubild teilen.');
+    } finally { wait.remove(); }
+  }
+
+  async function finish() {
+    const c = C.counts(S.e);
+    if (!await ask('Einsatz beenden?', `${c.done} von ${c.total} BÜ abgeschlossen.${S.e.signature ? '' : '\nNoch keine Unterschrift.'}\nDer Einsatz bleibt im Archiv.`, 'Einsatz beenden', 'Abbrechen', 'good')) return;
+    S.e.status = 'beendet';
+    log(S.e, `Einsatz beendet (${c.done}/${c.total})`);
+    persist();
+    S.activeId = null;
+    await S.db.del('meta', 'activeId').catch(() => {});
+    render(true);
+  }
+
+  async function reopen() {
+    if (!await ask('Einsatz wieder öffnen?', 'Der Vorgang wird protokolliert.', 'Wieder öffnen')) return;
+    S.e.status = 'aktiv';
+    log(S.e, 'Einsatz wieder geöffnet');
+    persist();
+    S.activeId = S.e.id;
+    await setMeta('activeId', S.e.id).catch(() => {});
+    render();
+  }
+
+  /* ---------- Touren & Stammdaten ---------- */
+
+  function tours() {
+    $('view').innerHTML = `<section><h2>Touren &amp; Stammdaten</h2>
+      <p class="muted">${TEST ? 'Stammdaten des Testmodus.' : 'Stammdaten des Einsatzmodus.'} Laufende und alte Einsätze werden durch Änderungen nicht verändert.</p>
+      <label class="filebtn primary wide huge">Excel / Stammdaten importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>
+      <div class="row"><button data-a="tourNew">＋ Neue Tour</button><button data-a="exportMaster" ${S.tours.length ? '' : 'disabled'}>Stammdaten exportieren</button></div>
+      ${S.tours.map(t => `<button class="item" data-a="tourEdit" data-nr="${esc(t.nr)}"><b>Tour ${esc(t.nr)}</b> · ${esc(t.name)}<br><small>${t.stops.length} BÜ · Strecke ${esc([...new Set(t.stops.map(s => s.strecke))].join(', '))}</small></button>`).join('')}
+    </section>`;
+  }
+
+  function tour() {
+    const t = S.tourEdit;
+    const field = (id, label, value, extra = '') => `<label>${label}<input id="${id}" value="${esc(value)}" ${extra}></label>`;
+    $('view').innerHTML = `<section><h2>${t.isNew ? 'Neue Tour' : 'Tour ' + esc(t.nr)}</h2>
+      ${field('tNr', 'Tournummer', t.nr, t.isNew ? 'inputmode="numeric"' : 'disabled')}
+      ${field('tName', 'Name / Ort', t.name)}
+      ${field('tSammel', 'Sammelstelle / BÜ-Tour (Beauftragung)', t.sammelstelle)}
+      ${field('tFirma', 'Räumfirma', t.raeumfirma)}
+      ${field('tAim', 'AIM Netz', t.aimNetz)}
+      ${field('tBezirk', 'Netzbezirk', t.netzbezirk)}
+      ${field('tAuftrag', 'Standard-Auftragsnummer', t.auftragsnummer)}
+      <h3>Fahrdienstleiter</h3><div id="fdlList">${(t.fdl || []).map(fdlRow).join('')}</div>
+      <button class="wide" data-a="fdlAdd">＋ Fahrdienstleiter</button>
+    </section>
+    <section><h2>Bahnübergänge (${t.stops.length})</h2>
+      ${t.stops.map((s, i) => `<div class="card-row"><b>${i + 1}. Str. ${esc(s.strecke)} · km ${esc(s.km)}</b><br>${esc(s.adresse || s.koordText || '–')}
+        <div class="row"><button data-a="buEdit" data-i="${i}">Bearbeiten</button><button class="fix" data-a="buUp" data-i="${i}" aria-label="nach oben">↑</button><button class="fix" data-a="buDown" data-i="${i}" aria-label="nach unten">↓</button></div></div>`).join('')}
+      <button class="wide" data-a="buEdit" data-i="-1">＋ Bahnübergang</button>
+    </section>
+    <button class="primary wide huge" data-a="tourSave">Tour speichern</button>
+    <button class="wide" data-a="view" data-v="tours">Abbrechen</button>
+    ${t.isNew ? '' : '<button class="danger wide" data-a="tourDelete">Tour löschen</button>'}`;
+  }
+
+  function readTourFields() {
+    const t = S.tourEdit;
+    if (t.isNew) t.nr = $('tNr').value.trim();
+    Object.entries({ name: 'tName', sammelstelle: 'tSammel', raeumfirma: 'tFirma', aimNetz: 'tAim', netzbezirk: 'tBezirk', auftragsnummer: 'tAuftrag' })
+      .forEach(([k, id]) => { t[k] = $(id).value.trim(); });
+    t.fdl = readFdl();
+  }
+
+  function buDialog(i) {
+    readTourFields();
+    const t = S.tourEdit;
+    const s = i >= 0 ? t.stops[i] : { strecke: '', km: '', bez: '', adresse: '', lat: null, lon: null };
+    const field = (id, label, v, mode = 'text') => `<label>${label}<input id="${id}" inputmode="${mode}" value="${esc(v ?? '')}"></label>`;
+    const box = openModal(`<h2>${i >= 0 ? 'BÜ bearbeiten' : 'Neuer BÜ'}</h2>
+      ${field('bStr', 'Streckennummer', s.strecke, 'numeric')}${field('bKm', 'Streckenkilometer', s.km, 'decimal')}
+      ${field('bBez', 'Bezeichnung (optional)', s.bez)}${field('bAdr', 'Adresse', s.adresse)}
+      ${field('bLat', 'Breitengrad (optional, z. B. 51.9801)', s.lat)}${field('bLon', 'Längengrad (optional, z. B. 7.2951)', s.lon)}
+      <button class="primary wide huge" id="bOk">Übernehmen</button><button class="wide" id="bNo">Abbrechen</button>
+      ${i >= 0 ? '<button class="danger wide" id="bDel">BÜ aus der Tour löschen</button>' : ''}`);
+    box.querySelector('#bNo').onclick = closeModal;
+    box.querySelector('#bOk').onclick = () => {
+      const get = id => box.querySelector('#' + id).value.trim();
+      const num = v => v === '' ? null : Number(v.replace(',', '.'));
+      const neu = { ...s, strecke: get('bStr'), km: get('bKm').replace('.', ','), bez: get('bBez'), adresse: get('bAdr'), lat: num(get('bLat')), lon: num(get('bLon')) };
+      if (!neu.km && !neu.adresse) return alert('Bitte Streckenkilometer oder Adresse angeben.');
+      if ((neu.lat === null) !== (neu.lon === null) || Number.isNaN(neu.lat) || Number.isNaN(neu.lon)) return alert('Koordinaten bitte vollständig als Dezimalzahlen angeben.');
+      if (neu.lat === null) neu.koordText = '';
+      if (t.stops.some((x, j) => j !== i && C.buKey(x) === C.buKey(neu))) return alert('Dieser Bahnübergang (Strecke + km) ist in der Tour schon vorhanden.');
+      if (i >= 0) t.stops[i] = neu; else t.stops.push({ ...neu, id: C.uid('bu') });
+      closeModal();
+      render();
+    };
+    box.querySelector('#bDel')?.addEventListener('click', () => {
+      if (!confirm('Bahnübergang aus den Stammdaten löschen?')) return;
+      t.stops.splice(i, 1);
+      closeModal();
+      render();
+    });
+  }
+
+  async function tourSave() {
+    readTourFields();
+    const t = S.tourEdit;
+    if (!t.nr) return info('Tournummer fehlt', 'Bitte eine Tournummer angeben.');
+    if (t.isNew && S.tours.some(x => x.nr === t.nr)) return info('Schon vorhanden', `Tour ${t.nr} existiert bereits.`);
+    const { isNew, ...data } = t;
+    data.sammelstelle ||= `Tour ${t.nr}${t.name ? ', ' + t.name : ''}`;
+    try { await S.db.put('tours', data); }
+    catch (err) { return alertBar('Tour nicht gespeichert: ' + err.message); }
+    await loadTours();
+    go('tours');
+    toast('Tour gespeichert.');
+  }
+
+  async function loadTours() {
+    S.tours = (await S.db.all('tours')).sort((a, b) => a.nr.localeCompare(b.nr, 'de', { numeric: true }));
+  }
+
+  async function importFile(file) {
+    let incoming, warnings = [], defaults = null, logo = '';
+    try {
+      if (/\.json$/i.test(file.name)) {
+        const data = JSON.parse(await file.text());
+        if (data.app !== 'wdpro' || data.type !== 'stammdaten' || !Array.isArray(data.tours)
+          || data.tours.some(t => !t.nr || !Array.isArray(t.stops))) throw new Error('Keine Winterdienst-Stammdatendatei.');
+        incoming = data.tours.map(t => ({ ...t, nr: String(t.nr), fdl: t.fdl || [], auftraege: t.auftraege || {} }));
+        defaults = data.defaults || null;
+        if (/^data:image\/png;base64,/.test(data.logo || '')) logo = data.logo;
+      } else {
+        const parsed = XlsxImport.parseTours(await file.arrayBuffer());
+        incoming = parsed.tours;
+        warnings = parsed.warnings;
+      }
+    } catch (err) { return info('Import nicht möglich', err.message); }
+
+    const preview = C.mergeTours(S.tours, incoming, false).report;
+    const total = incoming.reduce((n, t) => n + t.stops.length, 0);
+    const box = openModal(`<h2>Import prüfen</h2>
+      <p>In der Datei: <b>${incoming.length} Touren, ${total} BÜ</b><br>
+      Neue Touren: <b>${preview.neueTouren.length}</b> · neue BÜ: <b>${preview.neueBu}</b><br>
+      Unverändert: ${preview.unveraendert} · geändert: ${preview.geaendert.length} · Dubletten übersprungen: ${preview.dubletten}</p>
+      ${preview.geaendert.length ? `<details><summary>Abweichungen anzeigen</summary>${preview.geaendert.slice(0, 80).map(g => `<p><small>Tour ${esc(g.tour)} km ${esc(g.km)}: ${esc(g.felder.join(', '))} · „${esc(g.alt)}“ → „${esc(g.neu)}“</small></p>`).join('')}</details>
+        <label class="check"><input type="checkbox" id="iOver">Geänderte Angaben aus der Datei übernehmen</label>` : ''}
+      ${warnings.length ? `<details><summary>Hinweise (${warnings.length})</summary>${warnings.map(w => `<p><small>${esc(w)}</small></p>`).join('')}</details>` : ''}
+      <label class="check"><input type="checkbox" id="iBoth" checked>Stammdaten in Test- und Einsatzmodus laden</label>
+      <button class="primary wide huge" id="iOk">Importieren</button><button class="wide" id="iNo">Abbrechen</button>`);
+    box.querySelector('#iNo').onclick = closeModal;
+    box.querySelector('#iOk').onclick = async () => {
+      const over = !!box.querySelector('#iOver')?.checked;
+      const both = box.querySelector('#iBoth').checked;
+      const button = box.querySelector('#iOk');
+      button.disabled = true;
+      button.textContent = 'Wird importiert …';
+      try {
+        const targets = [S.db];
+        if (both) targets.push(await DB.open(TEST ? 'einsatz' : 'test'));
+        for (const db of targets) {
+          const merged = C.mergeTours(await db.all('tours'), incoming, over).tours;
+          /* Leere Felder vorhandener Touren aus der Datei ergänzen. */
+          for (const t of merged) {
+            const src = incoming.find(x => x.nr === t.nr);
+            if (!src) continue;
+            ['name', 'sammelstelle', 'raeumfirma', 'aimNetz', 'netzbezirk', 'auftragsnummer'].forEach(k => { t[k] ||= src[k] || ''; });
+            if (!t.fdl?.length) t.fdl = src.fdl || [];
+            t.auftraege = { ...(src.auftraege || {}), ...(t.auftraege || {}) };
+          }
+          await db.replaceTours(merged);
+          if (defaults) await setMeta('defaults', defaults, db);
+          if (logo) await setMeta('logo', logo, db);
+        }
+        if (defaults) S.defaults = defaults;
+        if (logo) S.logo = logo;
+        await loadTours();
+        closeModal();
+        render(true);
+        toast(`Import abgeschlossen: ${S.tours.length} Touren vorhanden.`);
+      } catch (err) { closeModal(); alertBar('Import fehlgeschlagen: ' + err.message); }
+    };
+  }
+
+  function exportMaster() {
+    const data = { app: 'wdpro', type: 'stammdaten', version: 1, defaults: S.defaults, logo: S.logo, tours: S.tours };
+    fileDialog('Stammdaten', new File([JSON.stringify(data, null, 1)], 'Winterdienst_Stammdaten.json', { type: 'application/json' }),
+      '<div class="note">Enthält betriebliche Daten – nur intern weitergeben.</div>');
+  }
+
+  /* ---------- Datensicherung ---------- */
+
+  function backup() {
+    $('view').innerHTML = `<section><h2>Datensicherung (${TEST ? 'Test' : 'Einsatz'})</h2>
+      <p>Sichert Stammdaten, alle Einsätze, Unterschriften und Fotos dieses Modus in eine ZIP-Datei.</p>
+      <button class="primary wide huge" data-a="makeBackup">Sicherung erstellen</button>
+      <h3>Wiederherstellen</h3>
+      <p class="muted">Vorhandene Daten werden nicht gelöscht. Fehlendes wird ergänzt; bei gleichen Einsätzen gewinnt der neuere Stand.</p>
+      <label class="filebtn wide">Sicherungsdatei wählen<input type="file" data-c="restore" accept=".zip"></label></section>
+      <button class="wide" data-a="view" data-v="home">Zurück</button>`;
+  }
+
+  async function makeBackup() {
+    const wait = alertBar('Sicherung wird erstellt …', 'note');
+    try {
+      await S.queue;
+      const photos = await S.db.all('photos');
+      const data = {
+        app: 'wdpro', type: 'sicherung', version: 1, mode, exportedAt: new Date().toISOString(),
+        defaults: S.defaults, logo: S.logo, tours: S.tours, einsaetze: await S.db.all('einsaetze'),
+        photos: photos.map(({ blob, ...p }) => ({ ...p, path: `photos/${p.id}.${p.ext}` })),
+      };
+      const blob = await Zip.make([
+        { name: 'sicherung.json', blob: new Blob([JSON.stringify(data)]) },
+        ...photos.map(p => ({ name: `photos/${p.id}.${p.ext}`, blob: p.blob })),
+      ]);
+      fileDialog('Sicherung fertig', new File([blob], `${TEST ? 'TEST_' : ''}Winterdienst_Sicherung_${C.isoDate()}_${C.hhmm().replace(':', '')}.zip`, { type: 'application/zip' }),
+        `<p>${data.einsaetze.length} Einsätze, ${photos.length} Fotos.</p>`);
+    } catch (err) { alertBar('Sicherung fehlgeschlagen: ' + err.message); }
+    finally { wait.remove(); }
+  }
+
+  async function restore(file) {
+    try {
+      const files = await Zip.read(file);
+      if (!files.has('sicherung.json')) throw new Error('Keine Winterdienst-Sicherung.');
+      const data = JSON.parse(await (await files.get('sicherung.json')('application/json')).text());
+      if (data.app !== 'wdpro' || data.type !== 'sicherung' || !Array.isArray(data.einsaetze)) throw new Error('Keine Winterdienst-Sicherung.');
+      if (data.mode !== mode) throw new Error(`Diese Sicherung stammt aus dem ${data.mode === 'test' ? 'Testmodus' : 'Einsatzmodus'}. Bitte zuerst dorthin wechseln.`);
+      if (!await ask('Wiederherstellen?', `Sicherung vom ${C.deDateTime(Date.parse(data.exportedAt))}: ${data.einsaetze.length} Einsätze, ${data.photos.length} Fotos.`, 'Wiederherstellen')) return;
+      await S.queue;
+      let ne = 0, np = 0;
+      const havePhotos = new Set((await S.db.all('photos')).map(p => p.id));
+      for (const p of data.photos) {
+        if (havePhotos.has(p.id)) continue;
+        const get = files.get(p.path);
+        if (!get) throw new Error('Foto fehlt in der Sicherung: ' + p.path);
+        const { path, ...meta } = p;
+        await S.db.put('photos', { ...meta, blob: await get(p.type) });
+        np++;
+      }
+      for (const e of data.einsaetze) {
+        if (e.mode !== mode || !e.id || !Array.isArray(e.stops)) continue;
+        const old = await S.db.get('einsaetze', e.id);
+        if (!old || e.updatedAt > old.updatedAt) { await S.db.put('einsaetze', e); ne++; }
+      }
+      const merged = C.mergeTours(S.tours, data.tours || [], false).tours;
+      await S.db.replaceTours(merged);
+      if (!S.logo && data.logo) { S.logo = data.logo; await setMeta('logo', data.logo); }
+      if (!Object.keys(S.defaults).length && data.defaults) { S.defaults = data.defaults; await setMeta('defaults', data.defaults); }
+      localStorage.removeItem(JOURNAL);
+      await loadTours();
+      S.einsaetze = await S.db.all('einsaetze');
+      go('home');
+      info('Wiederhergestellt', `${ne} Einsätze und ${np} Fotos übernommen.`);
+    } catch (err) { info('Wiederherstellung nicht möglich', err.message); }
+  }
+
+  /* ---------- Hilfe ---------- */
+
+  async function help() {
+    const opt = (v, l) => `<option value="${v}" ${S.settings.navApp === v ? 'selected' : ''}>${l}</option>`;
+    $('view').innerHTML = `<section><h2>Einstellungen</h2>
+      <label>Navigation öffnen mit<select data-c="navApp">${opt('web', 'Google Maps (Standard-Link)')}${opt('gmaps-app', 'Google Maps App (direkt, muss installiert sein)')}${opt('apple', 'Apple Karten')}</select></label>
+      <p id="storageInfo" class="muted"></p></section>
+      <section><h2>Auf dem iPhone installieren</h2>
+        <p>1. Adresse in <b>Safari</b> öffnen.<br>2. Teilen-Symbol → <b>„Zum Home-Bildschirm“</b>.<br>3. App über das neue Symbol starten.<br>4. <b>Erst dort</b> Stammdaten laden – Safari und App haben getrennte Speicher.<br>5. Einmal im Flugmodus starten und prüfen.</p></section>
+      <section><h2>Wichtig</h2><p>Fotos aus der App-Kamera liegen <b>nur in dieser App</b>, nicht in „Fotos“. Nach jeder Schicht ZIP exportieren. Die App nicht vom Home-Bildschirm löschen, solange Daten darin sind.</p>
+        <p>${SAFETY}</p><p class="muted">Version ${VERSION}. Keine Übertragung an Server oder DB-Systeme. Google Maps/Apple Karten erhalten beim Öffnen nur das Fahrziel.</p></section>
+      <button class="wide" data-a="view" data-v="home">Zurück</button>`;
+    try {
+      const est = await navigator.storage.estimate();
+      const kept = await navigator.storage.persisted();
+      const el = $('storageInfo');
+      if (el) el.textContent = `Speicher belegt: ${(est.usage / 1048576).toFixed(1)} MB von ca. ${(est.quota / 1048576).toFixed(0)} MB · dauerhaft: ${kept ? 'ja' : 'nicht zugesichert'}`;
+    } catch (e) { /* Anzeige optional */ }
+  }
+
+  /* ---------- Ereignisse ---------- */
+
+  const actions = {
+    mode: el => switchMode(el.dataset.m),
+    resetTest,
+    view: el => go(el.dataset.v),
+    new: () => { S.formEdit = false; go('form'); },
+    editEinsatz: () => { S.formEdit = true; go('form'); },
+    backWork: () => { S.formEdit = false; go('work'); },
+    open: el => openEinsatz(el.dataset.id),
+    fdlAdd: () => $('fdlList').insertAdjacentHTML('beforeend', fdlRow()),
+    fdlDel: el => el.closest('.fdl').remove(),
+    tab: el => { S.tab = el.dataset.t; S.draft = null; render(true); },
+    jump: el => setStop(+el.dataset.i),
+    step: el => setStop(S.e.currentIndex + +el.dataset.d * (S.e.richtung === 'rueck' ? -1 : 1)),
+    nextOpen: () => { const i = C.nextOpenIndex(S.e, S.e.currentIndex); if (i !== null) setStop(i); },
+    arrive,
+    complete: (el, ev) => complete(ev),
+    correct: () => { S.draft = { buId: stop().id, rec: clone(record(stop().id)) }; render(); },
+    cancelCorrection: () => { S.draft = null; render(); },
+    saveCorrection,
+    reopenStop,
+    camera: el => pickPhoto(el.dataset.k, true),
+    library: el => pickPhoto(el.dataset.k, false),
+    photo: el => showPhoto(el.dataset.id),
+    sharePhotos: () => shareFiles(photosOf(stop().id).map(p => new File([p.blob], p.name, { type: p.type }))),
+    sigClear: async () => {
+      if (!S.e.signature || !await ask('Unterschrift löschen?', 'Die gespeicherte Unterschrift wird entfernt.', 'Löschen', 'Abbrechen', 'danger')) return;
+      S.e.signature = ''; S.e.signedAt = null; log(S.e, 'Unterschrift gelöscht'); persist(); render();
+    },
+    pdf: makePdf,
+    zip: makeZip,
+    finish,
+    reopen,
+    tourNew: () => { S.tourEdit = { isNew: true, nr: '', name: '', sammelstelle: '', raeumfirma: S.defaults.raeumfirma || '', aimNetz: '', netzbezirk: '', auftragsnummer: '', auftraege: {}, fdl: [], stops: [] }; go('tour'); },
+    tourEdit: el => { S.tourEdit = clone(S.tours.find(t => t.nr === el.dataset.nr)); go('tour'); },
+    buEdit: el => buDialog(+el.dataset.i),
+    buUp: el => moveBu(+el.dataset.i, -1),
+    buDown: el => moveBu(+el.dataset.i, 1),
+    tourSave,
+    tourDelete: async () => {
+      if (!await ask('Tour löschen?', `Tour ${S.tourEdit.nr} aus den Stammdaten entfernen? Vorhandene Einsätze bleiben erhalten.`, 'Tour löschen', 'Abbrechen', 'danger')) return;
+      await S.db.del('tours', S.tourEdit.nr); await loadTours(); go('tours');
+    },
+    exportMaster,
+    makeBackup,
+  };
+
+  function moveBu(i, d) {
+    readTourFields();
+    const a = S.tourEdit.stops;
+    if (i + d < 0 || i + d >= a.length) return;
+    [a[i], a[i + d]] = [a[i + d], a[i]];
+    render();
+  }
+
+  function onChange(el) {
+    const c = el.dataset.c;
+    if (c === 'import' || c === 'restore') {
+      const f = el.files[0];
+      el.value = '';
+      if (f) (c === 'import' ? importFile : restore)(f);
+    } else if (c === 'act') {
+      const r = shown();
+      const f = el.dataset.f;
+      r[f] = el.checked;
+      if (el.checked) {
+        if (f === 'kontrolliert') r.geraeumt = r.gestreut = false;
+        else r.kontrolliert = false;
+      }
+      changed();
+      render();
+    } else if (c === 'when' || c === 'note') {
+      const r = shown();
+      r.uhrzeit = $('rZeit').value;
+      r.datum = $('rDatum').value || (r.uhrzeit ? S.e.datum : '');
+      r.notiz = $('rNotiz').value;
+      changed();
+    } else if (c === 'aep') {
+      const r = record(stop().id);
+      r.aep = el.checked;
+      r.aepAt = el.checked ? Date.now() : null;
+      if (S.draft) { S.draft.rec.aep = r.aep; S.draft.rec.aepAt = r.aepAt; }
+      const text = `AEP-W2-Übermittlung ${el.checked ? 'manuell bestätigt' : 'Bestätigung zurückgenommen'}`;
+      r.history.push({ at: Date.now(), text });
+      log(S.e, `BÜ km ${stop().km}: ${text}`);
+      persist();
+      render();
+    } else if (c === 'check') {
+      S.e.checks[el.dataset.i] = el.checked;
+      el.parentElement.classList.toggle('on', el.checked);
+      persist();
+    } else if (c === 'navApp') {
+      S.settings.navApp = el.value;
+      setMeta('settings', S.settings).catch(() => alertBar('Einstellung nicht gespeichert.'));
+    }
+  }
+
+  function bind() {
+    for (const root of [$('view'), $('dock')]) {
+      root.addEventListener('click', ev => {
+        const el = ev.target.closest('[data-a]');
+        if (el && !el.disabled) actions[el.dataset.a]?.(el, ev);
+      });
+    }
+    $('view').addEventListener('change', ev => { if (ev.target.dataset.c) onChange(ev.target); });
+    $('view').addEventListener('input', ev => { if (['when', 'note'].includes(ev.target.dataset.c)) onChange(ev.target); });
+    for (const id of ['cameraInput', 'libraryInput']) {
+      $(id).addEventListener('change', ev => addPhotos(Array.from(ev.target.files)));
+    }
+    $('homeBtn').onclick = () => { S.formEdit = false; go('home'); };
+    /* Rückkehr aus der Navigation: aktiven BÜ oben zeigen. */
+    const back = () => { if (!document.hidden && S.view === 'work' && S.tab === 'arbeit' && $('modal').hidden && !S.busy) window.scrollTo(0, 0); };
+    let away = false;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) away = $('modal').hidden && S.view === 'work';
+      else if (away) { away = false; if (!S.picking) back(); S.picking = false; }
+    });
+  }
+
+  function serviceWorker() {
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+    let reloading = false;
+    const had = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (had && !reloading) { reloading = true; location.reload(); }
+      else offlineStatus();
+    });
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      const offer = () => {
+        if (!reg.waiting || !navigator.serviceWorker.controller) return;
+        const bar = alertBar('Neue Version verfügbar – hier tippen zum Aktualisieren.', 'note');
+        bar.onclick = () => reg.waiting.postMessage('update');
+      };
+      offer();
+      reg.addEventListener('updatefound', () => reg.installing.addEventListener('statechange', offer));
+      navigator.serviceWorker.ready.then(() => setTimeout(offlineStatus, 500));
+    }).catch(err => alertBar('Offline-Funktion konnte nicht aktiviert werden: ' + err.message));
+  }
+
+  async function start() {
+    chrome();
+    try {
+      S.db = await DB.open(mode);
+      await loadTours();
+      S.einsaetze = await S.db.all('einsaetze');
+      S.defaults = await getMeta('defaults') || {};
+      S.logo = await getMeta('logo') || '';
+      S.settings = await getMeta('settings') || S.settings;
+      S.activeId = await getMeta('activeId') || null;
+    } catch (err) {
+      console.error(err);
+      $('view').innerHTML = `<div class="err">Lokaler Speicher nicht verfügbar: ${esc(err.message)}<br>Nicht im privaten Modus öffnen. Bis zur Behebung die Papierliste verwenden.</div>`;
+      return;
+    }
+    /* Journal wiederherstellen, falls die App vor dem Datenbank-Schreiben beendet wurde. */
+    try {
+      const j = JSON.parse(localStorage.getItem(JOURNAL) || 'null');
+      if (j && j.mode === mode) {
+        const i = S.einsaetze.findIndex(x => x.id === j.id);
+        if (i < 0 || j.updatedAt > S.einsaetze[i].updatedAt) {
+          /* Zuerst anzeigen, auch wenn das Zurückschreiben scheitern sollte. */
+          if (i < 0) S.einsaetze.push(j); else S.einsaetze[i] = j;
+          await S.db.put('einsaetze', j);
+        }
+      }
+    } catch (err) { alertBar('Zwischenspeicher konnte nicht in die Datenbank übernommen werden. Bitte Datensicherung erstellen.'); }
+    bind();
+    const active = S.einsaetze.find(x => x.id === S.activeId && x.status === 'aktiv');
+    if (active) await openEinsatz(active.id);
+    else render();
+    serviceWorker();
+  }
+
+  start();
+})();
