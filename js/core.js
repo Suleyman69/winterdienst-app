@@ -172,6 +172,59 @@
     return null;
   }
 
+  /* Koordinaten aus JPEG-EXIF, sonst null (nichts wird geschätzt). */
+  function exifGps(buffer) {
+    try {
+      const v = new DataView(buffer);
+      if (v.getUint16(0) !== 0xffd8) return null;
+      let p = 2;
+      while (p + 4 < v.byteLength) {
+        const marker = v.getUint16(p);
+        const len = v.getUint16(p + 2);
+        if (marker === 0xffe1 && v.getUint32(p + 4) === 0x45786966) {
+          const t = p + 10;
+          const le = v.getUint16(t) === 0x4949;
+          const u16 = o => v.getUint16(t + o, le);
+          const u32 = o => v.getUint32(t + o, le);
+          const find = (ifd, tag) => {
+            const n = u16(ifd);
+            for (let i = 0; i < n; i++) if (u16(ifd + 2 + i * 12) === tag) return ifd + 2 + i * 12;
+            return null;
+          };
+          const root = find(u32(4), 0x8825);
+          if (root === null) return null;
+          const ifd = u32(root + 8);
+          const coord = (refTag, valTag, negative) => {
+            const ref = find(ifd, refTag), val = find(ifd, valTag);
+            if (ref === null || val === null) return null;
+            const off = u32(val + 8);
+            const [d, m, s] = [0, 8, 16].map(k => u32(off + k) / u32(off + k + 4));
+            const x = d + m / 60 + s / 3600;
+            return String.fromCharCode(v.getUint8(t + ref + 8)) === negative ? -x : x;
+          };
+          const lat = coord(1, 2, 'S'), lon = coord(3, 4, 'W');
+          return Number.isFinite(lat) && Number.isFinite(lon) && (lat || lon) ? { lat, lon } : null;
+        }
+        if ((marker & 0xff00) !== 0xff00 || marker === 0xffda) break;
+        p += 2 + len;
+      }
+    } catch (e) { /* beschädigte Metadaten ignorieren */ }
+    return null;
+  }
+
+  /* Weitergabe genau einer Tour: nur Streckendaten und Kontakte, keine Einsatz- oder Personendaten. */
+  function tourPackage(t, logo) {
+    const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
+    return {
+      app: 'wdpro', type: 'tour', version: 1, logo: logo || '',
+      tours: [{
+        ...pick(t, ['nr', 'name', 'sammelstelle', 'aimNetz', 'netzbezirk']),
+        fdl: (t.fdl || []).map(f => pick(f, ['name', 'tel'])),
+        stops: t.stops.map(s => pick(s, ['id', 'strecke', 'km', 'bez', 'adresse', 'lat', 'lon', 'koordText'])),
+      }],
+    };
+  }
+
   /* Importierte Touren mit vorhandenen zusammenführen, ohne Dubletten. */
   function mergeTours(existing, incoming, overwrite) {
     const tours = JSON.parse(JSON.stringify(existing));
@@ -213,7 +266,7 @@
   const Core = {
     pad, isoDate, hhmm, deDate, deDateTime, uid, clean, kmNumber, buKey, parseBuText, city, buLine,
     navDestination, navUrl, telHref, nextOpenIndex, counts, validateRecord, safeName, photoName,
-    exifDate, mergeTours,
+    exifDate, exifGps, tourPackage, mergeTours,
   };
   root.Core = Core;
   if (typeof module !== 'undefined') module.exports = Core;

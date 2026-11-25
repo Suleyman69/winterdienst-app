@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const C = window.Core;
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -151,7 +151,7 @@
         : '<b>EINSATZMODUS:</b> echte Dokumentation. Nur tatsächliche Zeiten und Leistungen erfassen.'}</p>
       </section>
       ${!S.tours.length ? `<section><h2>Zuerst: Stammdaten laden</h2>
-        <p>Datei <b>Winterdienst_Stammdaten.json</b> (empfohlen) oder die Excel-Datei auswählen.</p>
+        <p>Datei <b>Winterdienst_Stammdaten.json</b> (empfohlen), ein Tourpaket oder die Excel-Datei auswählen.</p>
         <label class="filebtn primary wide huge">Datei auswählen<input type="file" data-c="import" accept=".json,.xlsx"></label></section>` : ''}
       <section>
         ${active ? `<button class="primary wide huge" data-a="open" data-id="${esc(active.id)}">▶ Einsatz fortsetzen: Tour ${esc(active.tourNr)} · ${C.deDate(active.datum)}</button>` : ''}
@@ -183,7 +183,7 @@
         const names = await caches.keys();
         const name = names.find(n => n === 'wdpro-' + VERSION);
         const n = name ? (await (await caches.open(name)).keys()).length : 0;
-        ok = n >= 17 && !!navigator.serviceWorker.controller;
+        ok = n >= 18 && !!navigator.serviceWorker.controller;
         text = ok ? '✓ Offline bereit – die App startet auch ohne Netz.'
           : 'Offline wird vorbereitet … App einmal mit Netz öffnen, schließen und erneut öffnen.';
       }
@@ -236,26 +236,28 @@
     const d = S.defaults;
     const v = edit || {
       datum: defaultDate(), vorarbeiter: localStorage.getItem('wdpro-vorarbeiter') || d.vorarbeiter || '',
-      mitarbeiter: '', schicht: d.schicht || 'Frühschicht', beginn: d.beginn || '04:00', ende: d.ende || '12:00',
+      mitarbeiter: '', raeumfirma: '', schicht: d.schicht || 'Frühschicht', beginn: d.beginn || '04:00', ende: d.ende || '12:00',
       leitstelle: d.leitstelle || LEITSTELLE, richtung: 'vor',
       tourNr: S.tours.some(t => t.nr === '517') ? '517' : S.tours[0]?.nr,
     };
     $('view').innerHTML = `<form id="f" autocomplete="off">
       <section><h2>${edit ? 'Einsatzangaben bearbeiten' : 'Neuer Einsatz'}</h2>
-        <label>Einsatzdatum<input type="date" id="datum" value="${esc(v.datum)}" required></label>
         <label>BÜ-Tour<select id="tourNr" ${edit ? 'disabled' : ''}>${edit
         ? `<option value="${esc(v.tourNr)}">Tour ${esc(v.tourNr)} ${esc(v.tourName)}</option>`
         : S.tours.map(t => `<option value="${esc(t.nr)}" ${t.nr === v.tourNr ? 'selected' : ''}>Tour ${esc(t.nr)} · ${esc(t.name)} (${t.stops.length} BÜ)</option>`).join('')}</select></label>
-        ${edit ? '' : '<label>Richtung<select id="richtung"></select></label>'}
+        <label>Name Räumfirma<input id="raeumfirma" value="${esc(v.raeumfirma || '')}"></label>
         <label>Auftragsnummer<input id="auftragsnummer" value="${esc(v.auftragsnummer || '')}"></label>
-        <label>Vorarbeiter<input id="vorarbeiter" value="${esc(v.vorarbeiter)}" required></label>
+        <label>Name Vorarbeiter<input id="vorarbeiter" value="${esc(v.vorarbeiter)}" required></label>
+        <label>Einsatzdatum<input type="date" id="datum" value="${esc(v.datum)}" required></label>
+        <label>Schicht<select id="schicht">${['Frühschicht', 'Tagschicht', 'Spätschicht', 'Nachtschicht'].map(s => `<option ${s === v.schicht ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        ${edit ? '' : '<label>Richtung<select id="richtung"></select></label>'}
+        <details><summary>Weitere Angaben (optional)</summary>
         <label>Weitere Mitarbeiter<input id="mitarbeiter" value="${esc(v.mitarbeiter || '')}"></label>
-        <label>Räumfirma<input id="raeumfirma" value="${esc(v.raeumfirma || '')}"></label>
         <label>AIM Netz<input id="aimNetz" value="${esc(v.aimNetz || '')}"></label>
         <label>Netzbezirk<input id="netzbezirk" value="${esc(v.netzbezirk || '')}"></label>
-        <label>Schicht<select id="schicht">${['Frühschicht', 'Tagschicht', 'Spätschicht', 'Nachtschicht'].map(s => `<option ${s === v.schicht ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
         <div class="row"><label>Beginn (geplant)<input type="time" id="beginn" value="${esc(v.beginn)}"></label>
         <label>Ende (geplant)<input type="time" id="ende" value="${esc(v.ende)}"></label></div>
+        </details>
       </section>
       <section><h2>Fahrdienstleiter</h2>
         <div class="note">Nummern mit dem <b>aktuellen Sicherungsplan</b> abgleichen.</div>
@@ -279,7 +281,7 @@
     const fillTour = () => {
       const t = tourNow();
       if (!t) return;
-      $('raeumfirma').value = t.raeumfirma || d.raeumfirma || '';
+      $('raeumfirma').value = t.raeumfirma || d.raeumfirma || localStorage.getItem('wdpro-raeumfirma') || '';
       $('aimNetz').value = t.aimNetz || '';
       $('netzbezirk').value = t.netzbezirk || '';
       $('fdlList').innerHTML = (t.fdl?.length ? t.fdl : [{}]).map(fdlRow).join('');
@@ -307,10 +309,9 @@
     const richtung = $('richtung')?.value;
     if (!data.datum || !data.vorarbeiter) return info('Angaben fehlen', 'Einsatzdatum und Vorarbeiter sind erforderlich.');
     const missing = [];
+    if (!data.raeumfirma) missing.push('Name Räumfirma');
     if (!data.auftragsnummer) missing.push('Auftragsnummer');
     if (!data.fdl.some(f => f.tel)) missing.push('Fahrdienstleiter mit Telefonnummer');
-    if (!data.aimNetz) missing.push('AIM Netz');
-    if (!data.netzbezirk) missing.push('Netzbezirk');
     if (!S.formEdit && missing.length && !await ask('Angaben unvollständig', 'Noch leer:\n• ' + missing.join('\n• ') + '\n\nKann später ergänzt werden.', 'Trotzdem starten', 'Zurück')) return;
 
     const tourData = S.tours.find(t => t.nr === tourNr);
@@ -319,6 +320,7 @@
       await S.db.put('tours', tourData);
     }
     localStorage.setItem('wdpro-vorarbeiter', data.vorarbeiter);
+    if (data.raeumfirma) localStorage.setItem('wdpro-raeumfirma', data.raeumfirma);
 
     if (S.formEdit) {
       const changed = Object.keys(data).filter(k => JSON.stringify(data[k]) !== JSON.stringify(S.e[k] ?? (k === 'fdl' ? [] : '')));
@@ -428,6 +430,8 @@
         <button class="primary wide huge" data-a="arrive" ${dis}>Jetzt angekommen</button>
         <div class="row"><label>Datum<input type="date" id="rDatum" data-c="when" value="${esc(r.datum || (r.uhrzeit ? e.datum : ''))}" ${dis}></label>
         <label>Ankunftszeit<input type="time" id="rZeit" data-c="when" value="${esc(r.uhrzeit)}" ${dis}></label></div>
+        ${!closed() && navigator.geolocation && !localStorage.getItem('wdpro-gps') ? `<div class="note">GPS-Koordinaten in die Fotobeschriftung aufnehmen? (einmalige Auswahl)
+          <div class="row"><button data-a="gpsOn">Standort freigeben</button><button data-a="gpsOff">Ohne GPS</button></div></div>` : ''}
         ${photoBlock('Vorher', s, closed())}
         <div class="note">Winterdienst nur nach den geltenden Sicherheitsvorgaben. ${SAFETY} Nur an sicherem Standort fotografieren.</div>
         ${photoBlock('Nachher', s, closed())}
@@ -436,7 +440,7 @@
         <label>Notiz (optional)<textarea id="rNotiz" data-c="note" rows="2" ${dis}>${esc(r.notiz)}</textarea></label>
         <label class="check ${saved.aep ? 'on' : ''}"><input type="checkbox" data-c="aep" ${saved.aep ? 'checked' : ''} ${closed() ? 'disabled' : ''}>Fotos in AEP-W2 übermittelt</label>
         <small>Nur ankreuzen, wenn wirklich übermittelt. Die App überträgt nichts an DB-Systeme.${saved.aepAt ? ' Bestätigt: ' + C.deDateTime(saved.aepAt) : ''}</small>
-        ${anyPhoto ? '<button class="wide" data-a="sharePhotos">Fotos dieses BÜ teilen / sichern</button>' : ''}
+        ${anyPhoto ? '<button class="wide" data-a="sharePhotos">Fotos dieses BÜ teilen / sichern</button><button class="wide" data-a="shareLabelled">Beschriftete Kopien teilen / sichern</button>' : ''}
         ${correcting ? `<button class="good wide huge" data-a="saveCorrection">Korrektur speichern</button>
           <button class="wide" data-a="cancelCorrection">Abbrechen</button>
           ${saved.done ? '<button class="danger wide" data-a="reopenStop">Als offen markieren</button>' : ''}`
@@ -480,14 +484,15 @@
     const e = S.e;
     $('tabBody').innerHTML = `<section><h2>Fahrdienstleiter &amp; Leitstelle</h2>
       ${e.fdl.length ? e.fdl.map(f => telButton(f.name || 'Fahrdienstleiter', f.tel)).join('') : '<div class="note">Kein Fahrdienstleiter eingetragen – unter „Abschluss → Einsatzangaben bearbeiten“ ergänzen.</div>'}
-      ${telButton('Winterdienstleitstelle', e.leitstelle)}
+      ${C.telHref(e.leitstelle) && C.telHref(e.leitstelle) !== C.telHref(LEITSTELLE) ? telButton('Winterdienstleitstelle (eingetragen)', e.leitstelle) : ''}
+      ${telButton('Winterdienstleitstelle', LEITSTELLE)}
       <div class="note">Zuständigen Fdl und Sicherungsmaßnahmen laut aktuellem Sicherungsplan bestätigen. Keine Arbeitsfreigabe durch diese App.</div></section>
       <section><h2>Vor dem Einsatz</h2>${checkList([0, 1, 2, 3, 4])}</section>
       <section><h2>Einsatzdaten</h2><p>${[
         ['Einsatz-ID', e.id], ['Datum', C.deDate(e.datum)], ['Auftragsnummer', e.auftragsnummer], ['Schicht', `${e.schicht} ${e.beginn}–${e.ende}`],
         ['Vorarbeiter', e.vorarbeiter], ['Mitarbeiter', e.mitarbeiter], ['Räumfirma', e.raeumfirma], ['AIM Netz', e.aimNetz],
         ['Netzbezirk', e.netzbezirk], ['Tour', `${e.tourNr} ${e.tourName}`],
-      ].map(([k, v]) => `<b>${k}:</b> ${esc(v || '–')}`).join('<br>')}</p></section>`;
+      ].filter(([k, v]) => v || !['AIM Netz', 'Netzbezirk', 'Mitarbeiter'].includes(k)).map(([k, v]) => `<b>${k}:</b> ${esc(v || '–')}`).join('<br>')}</p></section>`;
   }
 
   function tabFinish() {
@@ -513,7 +518,8 @@
         <button class="wide" data-a="sigClear" ${closed() ? 'disabled' : ''}>Unterschrift löschen</button>
       </section>
       <section><h2>Nachweise</h2>
-        <button class="primary wide huge" data-a="pdf">A4-PDF: Vorschau, speichern, teilen</button>
+        <button class="primary wide huge" data-a="pdf">Arbeitsnachweis (A4-PDF)</button>
+        <button class="primary wide huge" data-a="photoPdf">Fotodokumentation (PDF)</button>
         <button class="wide huge" data-a="zip">Fotos &amp; Protokoll als ZIP</button>
         <small>${S.photos.filter(p => !p.removedAt).length} Fotos nur auf diesem Gerät. Nach der Schicht ZIP exportieren und in „Dateien“ sichern.${e.zipExportedAt ? ' Letzter ZIP-Export: ' + C.deDateTime(e.zipExportedAt) : ''}</small>
         <p><small>Die Liste ist bei Verfügbarkeit der AEP-W2 über diese zu erfassen/übermitteln.</small></p>
@@ -736,8 +742,10 @@
           size: buffer.byteLength, blob: new Blob([buffer], { type }),
           takenAt: exif || (ctx.camera ? Date.now() : f.lastModified || null),
           takenSource: exif ? 'Aufnahmezeit laut Foto (EXIF)' : ctx.camera ? 'Zeitpunkt der Kameraaufnahme in der App' : f.lastModified ? 'Dateizeitstempel (nicht gesichert)' : 'unbekannt',
-          addedAt: Date.now(), origin: ctx.camera ? 'Kamera' : 'Auswahl', removedAt: null,
+          addedAt: Date.now(), origin: ctx.camera ? 'Kamera' : 'Auswahl', removedAt: null, gps: null,
         };
+        const found = C.exifGps(buffer);
+        if (found) p.gps = { ...found, source: 'Foto' };
         const same = S.e && S.e.id === ctx.einsatzId;
         const existing = same ? S.photos : await S.db.photos(ctx.einsatzId);
         p.seq = Math.max(0, ...existing.filter(x => x.buId === p.buId && x.kind === p.kind).map(x => x.seq)) + 1;
@@ -745,6 +753,7 @@
         await S.db.put('photos', p);
         if (same) S.photos.push(p);
         ok++;
+        if (ctx.camera && !p.gps) locate(p.id);
       }
       toast(ok === 1 ? `${ctx.kind}-Foto gespeichert.` : `${ok} Fotos gespeichert.`);
     } catch (err) {
@@ -755,6 +764,71 @@
       wait.remove();
       if (S.view === 'work') render();
     }
+  }
+
+  /* Läuft nach dem Speichern im Hintergrund; ohne Freigabe oder Ortung bleibt GPS leer. */
+  function locate(id) {
+    if (localStorage.getItem('wdpro-gps') !== '1' || !navigator.geolocation) return;
+    const asked = Date.now();
+    navigator.geolocation.getCurrentPosition(async pos => {
+      if (Math.abs(pos.timestamp - asked) > 120000) return;
+      const gps = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy, at: pos.timestamp, source: 'Gerät' };
+      try {
+        const p = S.photos.find(x => x.id === id) || await S.db.get('photos', id);
+        if (!p) return;
+        p.gps = gps;
+        await S.db.put('photos', p);
+      } catch (err) { console.warn('GPS nicht gespeichert', err); }
+    }, () => {}, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
+  }
+
+  function gpsEnable() {
+    localStorage.setItem('wdpro-gps', '1');
+    render();
+    navigator.geolocation.getCurrentPosition(() => toast('GPS freigegeben.'), err => {
+      if (err.code !== 1) return;
+      localStorage.setItem('wdpro-gps', '0');
+      info('Standort nicht freigegeben', 'Fotos werden ohne GPS gespeichert. Freigabe in den iPhone-Einstellungen erlauben und unter „Einstellungen & Hilfe“ wieder einschalten.');
+    }, { timeout: 30000 });
+  }
+
+  /* Erst erzeugen, dann teilen – das Teilen startet direkt aus dem Klick (iOS-Vorgabe). */
+  async function shareLabelled(list) {
+    const wait = alertBar('Beschriftete Kopien werden erstellt …', 'note');
+    try {
+      const files = [];
+      for (const p of list) {
+        const l = await FotoDoc.label(S.e, p);
+        files.push(new File([l.blob], l.name, { type: 'image/jpeg' }));
+      }
+      const url = URL.createObjectURL(files[0]);
+      const box = openModal(`<h2>Beschriftete Kopien (${files.length})</h2><img class="big" id="lImg" src="${url}" alt="Beschriftete Kopie">
+        <button class="primary wide huge" id="lShare">Teilen / sichern</button><button class="wide" id="lClose">Schließen</button>`);
+      box.querySelector('#lShare').onclick = () => shareFiles(files);
+      box.querySelector('#lClose').onclick = () => { URL.revokeObjectURL(url); closeModal(); };
+    } catch (err) { alertBar('Beschriftung fehlgeschlagen: ' + err.message); }
+    finally { wait.remove(); }
+  }
+
+  async function makePhotoPdf() {
+    const wait = alertBar('Fotodokumentation wird erstellt …', 'note');
+    try {
+      await S.queue;
+      const photos = (await S.db.photos(S.e.id)).filter(p => !p.removedAt);
+      if (!photos.length) return info('Keine Fotos', 'Für diesen Einsatz sind noch keine Fotos gespeichert.');
+      const pdf = await FotoDoc.pdf(S.e, photos);
+      fileDialog('Fotodokumentation', new File([pdf.blob], pdf.name, { type: 'application/pdf' }), `<p>${photos.length} Fotos.</p>`);
+    } catch (err) {
+      console.error(err);
+      alertBar('Fotodokumentation fehlgeschlagen: ' + err.message + ' – ZIP-Export verwenden.');
+    } finally { wait.remove(); }
+  }
+
+  function shareTour() {
+    const t = S.tours.find(x => x.nr === S.tourEdit.nr);
+    const file = new File([JSON.stringify(C.tourPackage(t, S.logo), null, 1)], `Winterdienst_Tour${C.safeName(t.nr)}.json`, { type: 'application/json' });
+    fileDialog(`Tour ${t.nr} weitergeben`, file, `<div class="note">Enthält nur diese Tour (${t.stops.length} BÜ, Adressen, Fdl-Kontakte, Formular-Logo) – keine Einsätze, Fotos, Unterschriften oder Auftragsnummern. Nur an berechtigte Kollegen senden.</div>
+      <p><small>Empfänger: Datei in „Dateien“ sichern → App öffnen → Touren &amp; Stammdaten → Importieren.</small></p>`);
   }
 
   async function updatePhoto(p, patch, text) {
@@ -776,12 +850,14 @@
       <p><b>${esc(p.name)}</b><br><small>${p.takenAt ? C.deDateTime(p.takenAt) : 'Zeit unbekannt'} · ${esc(p.takenSource)}<br>
       Hinzugefügt ${C.deDateTime(p.addedAt)} · ${(p.size / 1048576).toFixed(1)} MB${p.removedAt ? '<br>ENTFERNT ' + C.deDateTime(p.removedAt) : ''}</small></p>
       <button class="primary wide" id="pShare">Teilen / in „Fotos“ sichern</button>
+      ${p.removedAt ? '' : '<button class="wide" id="pLabel">Beschriftete Kopie</button>'}
       ${closed() ? '' : `${p.removedAt ? '<button class="wide" id="pRestore">Wiederherstellen</button>'
         : `<button class="wide" id="pMove">Ist ein ${other}-Foto</button><button class="danger wide" id="pDel">Entfernen</button>`}`}
       <button class="wide" id="pClose">Schließen</button>`);
     const done = () => { URL.revokeObjectURL(url); closeModal(); };
     box.querySelector('#pClose').onclick = done;
     box.querySelector('#pShare').onclick = () => shareFiles([new File([p.blob], p.name, { type: p.type })]);
+    box.querySelector('#pLabel')?.addEventListener('click', () => { done(); shareLabelled([p]); });
     box.querySelector('#pMove')?.addEventListener('click', () => {
       done();
       const seq = nextSeq(p.buId, other);
@@ -859,14 +935,23 @@
     try {
       await S.queue;
       const photos = await S.db.photos(e.id);
-      const csv = [['Datei', 'BÜ', 'Strecke', 'km', 'Adresse', 'Kategorie', 'Aufnahme', 'Zeitquelle', 'Hinzugefügt', 'Status', 'Auftragsnummer', 'Einsatz-ID']];
+      const csv = [['Datei', 'BÜ', 'Strecke', 'km', 'Adresse', 'Kategorie', 'Aufnahme', 'Zeitquelle', 'Hinzugefügt', 'Status', 'Auftragsnummer', 'Einsatz-ID', 'Tour', 'Vorarbeiter', 'GPS Breite', 'GPS Länge']];
+      const labelled = new Map();
+      let unlabelled = 0;
       const entries = [];
       for (const p of photos.sort((a, b) => a.name.localeCompare(b.name))) {
         const i = e.stops.findIndex(s => s.id === p.buId);
         const s = e.stops[i] || {};
         const path = `${p.removedAt ? 'Entfernt' : 'Fotos'}/${folderFor(e, p.buId)}/${p.name}`;
         entries.push({ name: path, blob: p.blob });
-        csv.push([path, i + 1, s.strecke, s.km, s.adresse || s.koordText, p.kind, C.deDateTime(p.takenAt), p.takenSource, C.deDateTime(p.addedAt), p.removedAt ? 'entfernt' : 'aktiv', e.auftragsnummer, e.id]);
+        if (!p.removedAt) {
+          try {
+            const l = await FotoDoc.label(e, p);
+            labelled.set(p.id, l);
+            entries.push({ name: `Beschriftet/${folderFor(e, p.buId)}/${l.name}`, blob: l.blob });
+          } catch (err) { console.error(err); unlabelled++; }
+        }
+        csv.push([path, i + 1, s.strecke, s.km, s.adresse || s.koordText, p.kind, C.deDateTime(p.takenAt), p.takenSource, C.deDateTime(p.addedAt), p.removedAt ? 'entfernt' : 'aktiv', e.auftragsnummer, e.id, e.tourNr, e.vorarbeiter, p.gps?.lat, p.gps?.lon]);
       }
       const csvText = '﻿' + csv.map(r => r.map(v => {
         let t = String(v ?? '');
@@ -877,12 +962,20 @@
       entries.push({ name: (TEST ? 'TEST_' : '') + 'Protokoll.json', blob: new Blob([JSON.stringify(e, null, 2)]) });
       const pdf = await Pdf.build(e, S.logo);
       entries.push({ name: pdf.name, blob: pdf.blob });
+      let photoPdf = false;
+      if (labelled.size) {
+        try {
+          const doc = await FotoDoc.pdf(e, photos, labelled);
+          entries.push({ name: doc.name, blob: doc.blob });
+          photoPdf = true;
+        } catch (err) { console.error(err); }
+      }
       const blob = await Zip.make(entries);
       e.zipExportedAt = Date.now();
       persist();
       render();
       fileDialog('ZIP fertig', new File([blob], `${TEST ? 'TEST_' : ''}${e.datum}_Tour${C.safeName(e.tourNr)}_Fotos.zip`, { type: 'application/zip' }),
-        `<p>${photos.length} Fotos, PDF und Protokoll enthalten.</p>`);
+        `<p>${photos.length} Fotos (Originale), beschriftete Kopien, Arbeitsnachweis${photoPdf ? ', Fotodokumentation' : ''} und Protokoll enthalten.</p>${unlabelled || (labelled.size && !photoPdf) ? '<div class="note">Beschriftung unvollständig – Originale sind vollständig enthalten.</div>' : ''}`);
     } catch (err) {
       console.error(err);
       alertBar('ZIP fehlgeschlagen: ' + err.message + ' – Einzelfotos über das Vorschaubild teilen.');
@@ -915,7 +1008,7 @@
   function tours() {
     $('view').innerHTML = `<section><h2>Touren &amp; Stammdaten</h2>
       <p class="muted">${TEST ? 'Stammdaten des Testmodus.' : 'Stammdaten des Einsatzmodus.'} Laufende und alte Einsätze werden durch Änderungen nicht verändert.</p>
-      <label class="filebtn primary wide huge">Excel / Stammdaten importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>
+      <label class="filebtn primary wide huge">Excel / Stammdaten / Tour importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>
       <div class="row"><button data-a="tourNew">＋ Neue Tour</button><button data-a="exportMaster" ${S.tours.length ? '' : 'disabled'}>Stammdaten exportieren</button></div>
       ${S.tours.map(t => `<button class="item" data-a="tourEdit" data-nr="${esc(t.nr)}"><b>Tour ${esc(t.nr)}</b> · ${esc(t.name)}<br><small>${t.stops.length} BÜ · Strecke ${esc([...new Set(t.stops.map(s => s.strecke))].join(', '))}</small></button>`).join('')}
     </section>`;
@@ -925,6 +1018,7 @@
     const t = S.tourEdit;
     const field = (id, label, value, extra = '') => `<label>${label}<input id="${id}" value="${esc(value)}" ${extra}></label>`;
     $('view').innerHTML = `<section><h2>${t.isNew ? 'Neue Tour' : 'Tour ' + esc(t.nr)}</h2>
+      ${t.isNew ? '' : '<button class="primary wide" data-a="shareTour">Tour teilen / exportieren</button>'}
       ${field('tNr', 'Tournummer', t.nr, t.isNew ? 'inputmode="numeric"' : 'disabled')}
       ${field('tName', 'Name / Ort', t.name)}
       ${field('tSammel', 'Sammelstelle / BÜ-Tour (Beauftragung)', t.sammelstelle)}
@@ -1004,14 +1098,15 @@
   }
 
   async function importFile(file) {
-    let incoming, warnings = [], defaults = null, logo = '';
+    let incoming, warnings = [], defaults = null, logo = '', isPackage = false;
     try {
       if (/\.json$/i.test(file.name)) {
         const data = JSON.parse(await file.text());
-        if (data.app !== 'wdpro' || data.type !== 'stammdaten' || !Array.isArray(data.tours)
+        if (data.app !== 'wdpro' || !['stammdaten', 'tour'].includes(data.type) || !Array.isArray(data.tours)
           || data.tours.some(t => !t.nr || !Array.isArray(t.stops))) throw new Error('Keine Winterdienst-Stammdatendatei.');
         incoming = data.tours.map(t => ({ ...t, nr: String(t.nr), fdl: t.fdl || [], auftraege: t.auftraege || {} }));
-        defaults = data.defaults || null;
+        defaults = data.type === 'tour' ? null : data.defaults || null;
+        isPackage = data.type === 'tour';
         if (/^data:image\/png;base64,/.test(data.logo || '')) logo = data.logo;
       } else {
         const parsed = XlsxImport.parseTours(await file.arrayBuffer());
@@ -1053,10 +1148,10 @@
           }
           await db.replaceTours(merged);
           if (defaults) await setMeta('defaults', defaults, db);
-          if (logo) await setMeta('logo', logo, db);
+          if (logo && !(isPackage && await getMeta('logo', db))) await setMeta('logo', logo, db);
         }
         if (defaults) S.defaults = defaults;
-        if (logo) S.logo = logo;
+        if (logo && !(isPackage && S.logo)) S.logo = logo;
         await loadTours();
         closeModal();
         render(true);
@@ -1145,6 +1240,7 @@
     const opt = (v, l) => `<option value="${v}" ${S.settings.navApp === v ? 'selected' : ''}>${l}</option>`;
     $('view').innerHTML = `<section><h2>Einstellungen</h2>
       <label>Navigation öffnen mit<select data-c="navApp">${opt('web', 'Google Maps (Standard-Link)')}${opt('gmaps-app', 'Google Maps App (direkt, muss installiert sein)')}${opt('apple', 'Apple Karten')}</select></label>
+      <label>GPS in Fotobeschriftung<select data-c="gps"><option value="0">Aus</option><option value="1" ${localStorage.getItem('wdpro-gps') === '1' ? 'selected' : ''}>Ein (Standortfreigabe nötig)</option></select></label>
       <p id="storageInfo" class="muted"></p></section>
       <section><h2>Auf dem iPhone installieren</h2>
         <p>1. Adresse in <b>Safari</b> öffnen.<br>2. Teilen-Symbol → <b>„Zum Home-Bildschirm“</b>.<br>3. App über das neue Symbol starten.<br>4. <b>Erst dort</b> Stammdaten laden – Safari und App haben getrennte Speicher.<br>5. Einmal im Flugmodus starten und prüfen.</p></section>
@@ -1190,6 +1286,11 @@
       S.e.signature = ''; S.e.signedAt = null; log(S.e, 'Unterschrift gelöscht'); persist(); render();
     },
     pdf: makePdf,
+    photoPdf: makePhotoPdf,
+    shareTour,
+    shareLabelled: () => shareLabelled(photosOf(stop().id)),
+    gpsOn: gpsEnable,
+    gpsOff: () => { localStorage.setItem('wdpro-gps', '0'); render(); },
     zip: makeZip,
     finish,
     reopen,
@@ -1251,6 +1352,9 @@
       S.e.checks[el.dataset.i] = el.checked;
       el.parentElement.classList.toggle('on', el.checked);
       persist();
+    } else if (c === 'gps') {
+      if (el.value === '1' && navigator.geolocation) gpsEnable();
+      else localStorage.setItem('wdpro-gps', '0');
     } else if (c === 'navApp') {
       S.settings.navApp = el.value;
       setMeta('settings', S.settings).catch(() => alertBar('Einstellung nicht gespeichert.'));
@@ -1289,11 +1393,13 @@
     });
     navigator.serviceWorker.register('sw.js').then(reg => {
       const offer = () => {
-        if (!reg.waiting || !navigator.serviceWorker.controller) return;
+        if (!reg.waiting || !navigator.serviceWorker.controller || document.querySelector('[data-update]')) return;
         const bar = alertBar('Neue Version verfügbar – hier tippen zum Aktualisieren.', 'note');
+        bar.dataset.update = '1';
         bar.onclick = () => reg.waiting.postMessage('update');
       };
       offer();
+      reg.installing?.addEventListener('statechange', offer);
       reg.addEventListener('updatefound', () => reg.installing.addEventListener('statechange', offer));
       navigator.serviceWorker.ready.then(() => setTimeout(offlineStatus, 500));
     }).catch(err => alertBar('Offline-Funktion konnte nicht aktiviert werden: ' + err.message));

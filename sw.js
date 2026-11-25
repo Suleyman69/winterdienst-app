@@ -1,9 +1,9 @@
 /* Offline-App-Shell. Bei jeder Änderung die Versionsnummer erhöhen (auch in js/app.js). */
-const CACHE = 'wdpro-1.0.0';
+const CACHE = 'wdpro-1.1.0';
 const ASSETS = [
   './', 'index.html', 'app.css', 'manifest.webmanifest',
   'vendor/fflate.min.js', 'vendor/jspdf.umd.min.js',
-  'js/core.js', 'js/db.js', 'js/zip.js', 'js/xlsx.js', 'js/pdf.js', 'js/app.js',
+  'js/core.js', 'js/db.js', 'js/zip.js', 'js/xlsx.js', 'js/pdf.js', 'js/fotodoc.js', 'js/app.js',
   'fonts/LiberationSans-Regular.ttf', 'fonts/LiberationSans-Bold.ttf',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];

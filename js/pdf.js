@@ -91,7 +91,6 @@
     const rowH = Math.max(6.6, Math.min(8.1, (BOTTOM - TOP - 12) / Math.max(n, 1)));
     const perPage = Math.floor((BOTTOM - TOP - 12) / rowH + 0.001);
     const pageCount = Math.max(1, Math.ceil(n / perPage));
-    let controlledOnly = false;
 
     for (let p = 0; p < pageCount; p++) {
       ops = [];
@@ -129,7 +128,6 @@
       for (const s of e.stops.slice(p * perPage, (p + 1) * perPage)) {
         const r = e.records[s.id] || {};
         const done = !!r.done;
-        if (done && r.kontrolliert) controlledOnly = true;
         const values = [
           e.sammelstelle || `Tour ${e.tourNr}`,
           s.strecke || '',
@@ -159,7 +157,6 @@
           const w = Math.min(60, 14 / signature.ratio);
           ops.push({ t: 'img', x: M + 147 - w / 2, y: fy - 12.5, w, h: w * signature.ratio, url: signature.url, img: signature.img, key: 'sig' });
         }
-        if (controlledOnly) text(M, fy + 8, '– / – mit Uhrzeit: nur kontrolliert, keine Maßnahme erforderlich.', { size: 7 });
         text(M, fy + 13, 'Die Liste ist bei Verfügbarkeit der AEP-W2 über diese zu erfassen/übermitteln.', { size: 8 });
       }
       if (test) text(105, 175, 'TEST', { size: 130, bold: true, align: 'center', color: '#f3b6b6', angle: 35, under: true });
@@ -249,5 +246,5 @@
     return { blob: doc.output('blob'), name: fileName(e), preview: () => pages.map(drawCanvas) };
   }
 
-  window.Pdf = { build, load };
+  window.Pdf = { build, load, newDoc };
 })();
