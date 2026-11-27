@@ -2,7 +2,8 @@
 (function () {
   'use strict';
   const C = window.Core;
-  const VERSION = '1.1.0';
+  const G = window.Geo;
+  const VERSION = '1.2.0';
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -183,7 +184,7 @@
         const names = await caches.keys();
         const name = names.find(n => n === 'wdpro-' + VERSION);
         const n = name ? (await (await caches.open(name)).keys()).length : 0;
-        ok = n >= 18 && !!navigator.serviceWorker.controller;
+        ok = n >= 19 && !!navigator.serviceWorker.controller;
         text = ok ? '✓ Offline bereit – die App startet auch ohne Netz.'
           : 'Offline wird vorbereitet … App einmal mit Netz öffnen, schließen und erneut öffnen.';
       }
@@ -388,19 +389,104 @@
     ({ arbeit: tabWork, liste: tabList, kontakte: tabContacts, abschluss: tabFinish })[S.tab]();
   }
 
+  /* Ein laufender Einsatz nutzt den aktuellen Prüfstand der Stammdaten (nur Anzeige, nichts wird
+     in den Einsatz geschrieben). Beendete Einsätze behalten ihren Stand. */
+  function withGeo(s) {
+    if (!s || !S.e || S.e.status !== 'aktiv') return s;
+    const m = S.tours.find(t => String(t.nr) === String(S.e.tourNr))?.stops.find(x => C.buKey(x) === C.buKey(s));
+    return m ? { ...s, geo: m.geo } : s;
+  }
+  const planFor = s => G.navPlan(withGeo(s));
+
+  function targetUrl(s) {
+    if (!s) return '';
+    const plan = planFor(s);
+    if (plan.kind === 'alt') return C.navUrl(s, S.settings.navApp);
+    return plan.kind === 'navi' ? C.navUrl(plan.ziel, S.settings.navApp) : '';
+  }
+
+  const extern = url => url.startsWith('https:') ? 'target="_blank" rel="noopener noreferrer"' : '';
+
   function navLink(s, cls, label, attrs = '') {
-    const url = s ? C.navUrl(s, S.settings.navApp) : '';
-    const target = url.startsWith('https:') ? 'target="_blank" rel="noopener noreferrer"' : '';
-    return url ? `<a class="btn ${cls}" href="${esc(url)}" ${target} ${attrs}>${label}</a>`
-      : `<button class="${cls}" ${attrs || 'disabled'}>${label}</button>`;
+    const url = targetUrl(s);
+    if (url) return `<a class="btn ${cls}" href="${esc(url)}" ${extern(url)} ${attrs}>${label}</a>`;
+    return `<button class="btn ${cls}" ${attrs || 'disabled'}>${label}</button>`;
+  }
+
+  /* Beschriftung der Navigationsknöpfe: gesperrte BÜ nie als Navigation ankündigen. */
+  const isLocked = s => !!s && planFor(s).kind === 'gesperrt';
+  const ownNavLabel = (s, label) => isLocked(s) ? '⛔ Navigation gesperrt' : label;
+  const completeLabel = (next, nextI, prefix = '') => nextI === null ? (prefix ? 'Trotzdem abschließen' : 'BÜ abschließen')
+    : isLocked(next) ? (prefix ? 'Trotzdem speichern (ohne Navigation)' : 'Speichern (ohne Navigation)')
+      : (prefix ? 'Trotzdem speichern &amp; Navigation' : 'Speichern &amp; Navigation');
+
+  /* Hinweis zum NÄCHSTEN BÜ, bevor „Speichern & Navigation“ die Karten-App öffnet. */
+  function nextWarn(next) {
+    if (!next) return '';
+    const plan = planFor(next);
+    if (!plan.warnungen.length) return '';
+    const head = plan.kind === 'gesperrt' ? 'Navigation gesperrt – ' : '';
+    return `<div class="note nextwarn"><b>Nächster BÜ (km ${esc(next.km)}):</b> ${head}${plan.warnungen.map(esc).join(' ')}</div>`;
+  }
+
+  function altLink(s, cls) {
+    const alt = planFor(s).alternative;
+    if (!alt) return '';
+    const url = C.navUrl(alt, S.settings.navApp);
+    const where = alt.walkM >= 30 ? `ca. ${alt.walkM} m vor dem BÜ` : `ca. ${alt.dist} m neben dem BÜ`;
+    return url ? `<a class="btn ${cls}" data-alt href="${esc(url)}" ${extern(url)}>➤ Alternative Zufahrt (${where})</a>
+      <small>${alt.status === 'vorort' ? '✓ Zufahrt vor Ort bestätigt.' : 'Zufahrt am Schreibtisch geprüft (Karte/Luftbild), <b>nicht vor Ort bestätigt</b>. Haltemöglichkeit nicht geprüft.'}</small>` : '';
+  }
+
+  const coord = p => `${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}`;
+
+  function geoInfo(s) {
+    const plan = planFor(s);
+    const g = plan.geo;
+    if (!g) return '';
+    const out = [];
+    if (plan.kind === 'gesperrt') out.push(`<div class="err">⛔ Navigation gesperrt. ${plan.warnungen.map(esc).join(' ')}</div>`);
+    else if (plan.warnungen.length) out.push(`<div class="err">${plan.warnungen.map(w => '⚠ ' + esc(w)).join('<br>')}</div>`);
+    if (plan.hinweise.length) out.push(`<div class="note">${plan.hinweise.map(esc).join('<br>')}</div>`);
+    out.push(g.bue ? `<div class="bue">BÜ-Standort: <b>${coord(g.bue)}</b><br><small>${g.bue.status === 'bestaetigt' ? '✓ bestätigt' : '<b>unbestätigt</b>'}${g.bue.source ? ' · ' + esc(g.bue.source) : ''}</small></div>`
+      : '<div class="bue">BÜ-Standort: <b>nicht bekannt</b></div>');
+    return out.join('');
+  }
+
+  /* Navigationsblock eines BÜ: Hauptziel, ggf. Alternative, Klarstellung. */
+  function navBlock(s) {
+    const plan = planFor(s);
+    const main = navLink(s, 'primary wide huge', ownNavLabel(s, '➤ Navigation starten'));
+    const note = plan.kind === 'navi'
+      ? `<small>${plan.zielIstBue ? 'Navigationsziel ist der BÜ-Standort.' : 'Navigationsziel ist die Zufahrt.'} Die Navigation ist <b>keine Zufahrtserlaubnis</b>.</small>`
+      : plan.kind === 'gesperrt' ? ''
+        : `<small>${s.lat != null ? 'Koordinaten aus den Stammdaten.' : 'Adresse ist kein bestätigter BÜ-GPS-Punkt.'} Vor Ort abgleichen.</small>`;
+    return `${geoInfo(s)}${main}${note}${altLink(s, 'wide')}`;
+  }
+
+  /* Prüft nur und zeigt an: Fotos bleiben unverändert, nichts wird gesperrt. */
+  function gpsSummary(kind, s) {
+    const g = withGeo(s);
+    if (!g.geo) return '';
+    const live = photosOf(s.id, kind);
+    if (!live.length) return '';
+    const results = live.map(p => G.photoCheck(p.gps, g));
+    const far = results.filter(r => r.state === 'weit');
+    if (far.length) return `<div class="err">⚠ ${live.length === 1 ? 'Das Foto ist' : `${far.length} von ${live.length} Fotos ${far.length === 1 ? 'ist' : 'sind'}`} weit vom BÜ entfernt (bis ${Math.max(...far.map(r => r.dist))} m). Richtiger BÜ gewählt?</div>`;
+    if (results.every(r => r.state === 'ok')) return `<div class="ok">GPS-Prüfung: ${live.length === 1 ? 'Foto passt' : `alle ${live.length} Fotos passen`} zum BÜ.</div>`;
+    const first = results.find(r => r.state !== 'ok');
+    return `<div class="note">GPS-Prüfung: ${esc(first.text)}</div>`;
   }
 
   function photoBlock(kind, s, locked) {
     const items = photosOf(s.id, kind, true);
     const live = items.filter(p => !p.removedAt);
+    const checked = withGeo(s);
+    const flag = p => !p.removedAt && checked.geo && G.photoCheck(p.gps, checked).state === 'weit' ? '⚠ ' : '';
     return `<div class="cat ${live.length ? '' : 'missing'}"><h3 style="margin-top:0">${kind}-Fotos (${live.length})</h3>
       <div class="photos">${items.map(p => `<button data-a="photo" data-id="${esc(p.id)}" class="${p.removedAt ? 'removed' : ''}">
-        <img alt="${kind}" src="${blobUrl(p.blob)}"><span>${p.removedAt ? 'entfernt' : p.takenAt ? C.hhmm(new Date(p.takenAt)) : '–'}</span></button>`).join('')}</div>
+        <img alt="${kind}" src="${blobUrl(p.blob)}"><span>${flag(p)}${p.removedAt ? 'entfernt' : p.takenAt ? C.hhmm(new Date(p.takenAt)) : '–'}</span></button>`).join('')}</div>
+      <div id="gps-${kind}">${gpsSummary(kind, s)}</div>
       <div class="row"><button class="primary" data-a="camera" data-k="${kind}" ${locked ? 'disabled' : ''}>📷 Kamera</button>
       <button data-a="library" data-k="${kind}" ${locked ? 'disabled' : ''}>Auswählen</button></div></div>`;
   }
@@ -411,9 +497,9 @@
     const r = shown();
     const saved = record(s.id);
     const correcting = !!S.draft;
-    const locked = closed() || (saved.done && !correcting);
+    const readOnly = closed() || (saved.done && !correcting);
     const nextI = C.nextOpenIndex(e, e.currentIndex);
-    const dis = locked ? 'disabled' : '';
+    const dis = readOnly ? 'disabled' : '';
     const check = (f, label) => `<label class="check ${r[f] ? 'on' : ''}"><input type="checkbox" data-c="act" data-f="${f}" ${r[f] ? 'checked' : ''} ${dis}>${label}</label>`;
     const anyPhoto = photosOf(s.id).length;
 
@@ -423,8 +509,7 @@
         <div class="address">${esc(s.adresse || s.koordText || 'Keine Adresse hinterlegt')}</div>
         ${saved.done ? `<div class="ok">✓ Abgeschlossen · ${C.deDate(saved.datum || e.datum)} ${esc(saved.uhrzeit)}</div>` : ''}
         ${correcting ? '<div class="note"><b>Korrektur läuft.</b> Erst „Korrektur speichern“ übernimmt die Änderungen.</div>' : ''}
-        ${navLink(s, 'primary wide huge', '➤ Navigation starten')}
-        <small>${s.lat != null ? 'Koordinaten aus den Stammdaten.' : 'Adresse ist kein bestätigter BÜ-GPS-Punkt.'} Vor Ort abgleichen.</small>
+        ${navBlock(s)}
       </section>
       <section>
         <button class="primary wide huge" data-a="arrive" ${dis}>Jetzt angekommen</button>
@@ -445,18 +530,18 @@
           <button class="wide" data-a="cancelCorrection">Abbrechen</button>
           ${saved.done ? '<button class="danger wide" data-a="reopenStop">Als offen markieren</button>' : ''}`
         : saved.done ? `<button class="warnbtn wide huge" data-a="correct" ${closed() ? 'disabled' : ''}>Korrigieren</button>`
-          : closed() ? '' : navLink(e.stops[nextI], 'good wide huge', nextI === null ? 'BÜ abschließen' : 'Speichern &amp; Navigation', 'data-a="complete"')}
+          : closed() ? '' : nextWarn(e.stops[nextI]) + navLink(e.stops[nextI], 'good wide huge', completeLabel(e.stops[nextI], nextI), 'data-a="complete"')}
         <div class="row"><button data-a="step" data-d="-1">‹ Zurück</button><button data-a="step" data-d="1">Weiter ohne Abschluss ›</button></div>
         ${saved.history.length ? `<details><summary>Änderungsverlauf (${saved.history.length})</summary>${saved.history.map(h =>
           `<p><small><b>${C.deDateTime(h.at)}</b> · ${esc(h.text)}</small></p>`).join('')}</details>` : ''}
       </section>`;
 
     if (!correcting && !closed()) {
-      $('dock').innerHTML = `<div class="inner"><div class="where">${TEST ? 'TEST · ' : ''}BÜ ${e.currentIndex + 1} · km ${esc(s.km)} · ${esc(s.adresse || s.koordText)}</div>
-        <div class="row">${navLink(s, '', 'Navigation')}
+      $('dock').innerHTML = `<div class="inner"><div class="where">${planFor(s).warnungen.length || (!saved.done && nextI !== null && planFor(e.stops[nextI]).warnungen.length) ? '⚠ ' : ''}${TEST ? 'TEST · ' : ''}BÜ ${e.currentIndex + 1} · km ${esc(s.km)} · ${esc(s.adresse || s.koordText)}</div>
+        <div class="row">${navLink(s, '', ownNavLabel(s, 'Navigation'))}
         ${saved.done
           ? (nextI === null ? '<button class="btn good" data-a="tab" data-t="abschluss">Zum Abschluss</button>' : '<button class="btn good" data-a="nextOpen">Nächster offener BÜ</button>')
-          : navLink(e.stops[nextI], 'good', nextI === null ? 'BÜ abschließen' : 'Speichern &amp; Navigation', 'data-a="complete"')}</div></div>`;
+          : navLink(e.stops[nextI], 'good', completeLabel(e.stops[nextI], nextI), 'data-a="complete"')}</div></div>`;
       $('dock').hidden = false;
       document.body.classList.add('has-dock');
     }
@@ -470,7 +555,7 @@
       const what = [r.geraeumt && 'geräumt', r.gestreut && 'gestreut', r.kontrolliert && 'kontrolliert'].filter(Boolean).join(', ');
       return `<button class="item ${i === e.currentIndex ? 'current' : ''} ${r.done ? 'done' : ''}" data-a="jump" data-i="${i}">
         <b>${i + 1}. km ${esc(s.km)}</b> · ${r.done ? `✓ ${esc(r.uhrzeit)} ${what}` : 'offen'}<br>${esc(s.adresse || s.koordText)}<br>
-        <small>Fotos: ${v} vorher / ${n} nachher${r.aep ? ' · AEP-W2 ✓' : ''}</small></button>`;
+        <small>Fotos: ${v} vorher / ${n} nachher${r.aep ? ' · AEP-W2 ✓' : ''}${G.statusLabel(withGeo(s)) ? '<br>' + G.statusLabel(withGeo(s)) : ''}</small></button>`;
     }).join('')}</section>`;
   }
 
@@ -615,7 +700,7 @@
       persist();
       const text = noPhoto.length ? `Foto fehlt: ${noPhoto.join(' und ')}.` : 'Fotos sind lokal gespeichert, die AEP-W2-Übermittlung ist noch nicht bestätigt.';
       const box = openModal(`<h2>${noPhoto.length ? '⚠ Foto fehlt' : 'AEP-W2 offen'}</h2><p>${text}</p>
-        ${navLink(e.stops[nextI], 'good wide huge', nextI === null ? 'Trotzdem abschließen' : 'Trotzdem speichern &amp; Navigation', 'id="mGo"')}
+        ${nextWarn(e.stops[nextI])}${navLink(e.stops[nextI], 'good wide huge', completeLabel(e.stops[nextI], nextI, 'trotzdem'), 'id="mGo"')}
         <button class="wide" id="mNo">Abbrechen</button>`);
       box.querySelector('#mGo').onclick = event => complete(event, { index: i });
       box.querySelector('#mNo').onclick = closeModal;
@@ -639,6 +724,8 @@
       if (nextI === null) {
         const c = C.counts(e);
         info('Ende der Reihenfolge', c.open ? `Noch ${c.open} BÜ offen – bitte prüfen.` : 'Alle BÜ sind abgeschlossen. Jetzt unterschreiben, PDF und ZIP erstellen.');
+      } else if (isLocked(e.stops[nextI])) {
+        info('Navigation gesperrt', planFor(e.stops[nextI]).warnungen.join(' '));
       } else if (!journalOk) {
         done.then(ok => ok && toast('Gespeichert. Bitte „Navigation starten“ antippen.'));
       }
@@ -778,6 +865,10 @@
         if (!p) return;
         p.gps = gps;
         await S.db.put('photos', p);
+        /* Nur die Prüfzeile erneuern, damit Eingaben nicht unterbrochen werden. */
+        if (S.view === 'work' && S.tab === 'arbeit' && stop().id === p.buId && $('gps-' + p.kind)) {
+          $('gps-' + p.kind).innerHTML = gpsSummary(p.kind, stop());
+        }
       } catch (err) { console.warn('GPS nicht gespeichert', err); }
     }, () => {}, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
   }
@@ -827,7 +918,7 @@
   function shareTour() {
     const t = S.tours.find(x => x.nr === S.tourEdit.nr);
     const file = new File([JSON.stringify(C.tourPackage(t, S.logo), null, 1)], `Winterdienst_Tour${C.safeName(t.nr)}.json`, { type: 'application/json' });
-    fileDialog(`Tour ${t.nr} weitergeben`, file, `<div class="note">Enthält nur diese Tour (${t.stops.length} BÜ, Adressen, Fdl-Kontakte, Formular-Logo) – keine Einsätze, Fotos, Unterschriften oder Auftragsnummern. Nur an berechtigte Kollegen senden.</div>
+    fileDialog(`Tour ${t.nr} weitergeben`, file, `<div class="note">Enthält nur diese Tour (${t.stops.length} BÜ, Adressen, Prüfstandorte, Fdl-Kontakte, Formular-Logo) – keine Einsätze, Fotos, Unterschriften oder Auftragsnummern. Nur an berechtigte Kollegen senden.</div>
       <p><small>Empfänger: Datei in „Dateien“ sichern → App öffnen → Touren &amp; Stammdaten → Importieren.</small></p>`);
   }
 
@@ -846,9 +937,12 @@
     if (!p) return;
     const other = p.kind === 'Vorher' ? 'Nachher' : 'Vorher';
     const url = URL.createObjectURL(p.blob);
+    const at = S.e.stops.find(x => x.id === p.buId);
+    const check = at && withGeo(at).geo ? G.photoCheck(p.gps, withGeo(at)) : null;
     const box = openModal(`<img class="big" src="${url}" alt="${esc(p.kind)}">
       <p><b>${esc(p.name)}</b><br><small>${p.takenAt ? C.deDateTime(p.takenAt) : 'Zeit unbekannt'} · ${esc(p.takenSource)}<br>
       Hinzugefügt ${C.deDateTime(p.addedAt)} · ${(p.size / 1048576).toFixed(1)} MB${p.removedAt ? '<br>ENTFERNT ' + C.deDateTime(p.removedAt) : ''}</small></p>
+      ${check ? `<div class="${check.state === 'ok' ? 'ok' : check.state === 'weit' ? 'err' : 'note'}">${esc(check.text)}</div>` : ''}
       <button class="primary wide" id="pShare">Teilen / in „Fotos“ sichern</button>
       ${p.removedAt ? '' : '<button class="wide" id="pLabel">Beschriftete Kopie</button>'}
       ${closed() ? '' : `${p.removedAt ? '<button class="wide" id="pRestore">Wiederherstellen</button>'
@@ -935,7 +1029,7 @@
     try {
       await S.queue;
       const photos = await S.db.photos(e.id);
-      const csv = [['Datei', 'BÜ', 'Strecke', 'km', 'Adresse', 'Kategorie', 'Aufnahme', 'Zeitquelle', 'Hinzugefügt', 'Status', 'Auftragsnummer', 'Einsatz-ID', 'Tour', 'Vorarbeiter', 'GPS Breite', 'GPS Länge']];
+      const csv = [['Datei', 'BÜ', 'Strecke', 'km', 'Adresse', 'Kategorie', 'Aufnahme', 'Zeitquelle', 'Hinzugefügt', 'Status', 'Auftragsnummer', 'Einsatz-ID', 'Tour', 'Vorarbeiter', 'GPS Breite', 'GPS Länge', 'GPS Genauigkeit m', 'Abstand BÜ m', 'GPS-Prüfung']];
       const labelled = new Map();
       let unlabelled = 0;
       const entries = [];
@@ -951,7 +1045,8 @@
             entries.push({ name: `Beschriftet/${folderFor(e, p.buId)}/${l.name}`, blob: l.blob });
           } catch (err) { console.error(err); unlabelled++; }
         }
-        csv.push([path, i + 1, s.strecke, s.km, s.adresse || s.koordText, p.kind, C.deDateTime(p.takenAt), p.takenSource, C.deDateTime(p.addedAt), p.removedAt ? 'entfernt' : 'aktiv', e.auftragsnummer, e.id, e.tourNr, e.vorarbeiter, p.gps?.lat, p.gps?.lon]);
+        const geo = withGeo(s).geo ? G.photoCheck(p.gps, withGeo(s)) : null;
+        csv.push([path, i + 1, s.strecke, s.km, s.adresse || s.koordText, p.kind, C.deDateTime(p.takenAt), p.takenSource, C.deDateTime(p.addedAt), p.removedAt ? 'entfernt' : 'aktiv', e.auftragsnummer, e.id, e.tourNr, e.vorarbeiter, p.gps?.lat, p.gps?.lon, p.gps?.acc == null ? '' : Math.round(p.gps.acc), geo?.dist, geo?.text]);
       }
       const csvText = '﻿' + csv.map(r => r.map(v => {
         let t = String(v ?? '');
@@ -1031,12 +1126,96 @@
     </section>
     <section><h2>Bahnübergänge (${t.stops.length})</h2>
       ${t.stops.map((s, i) => `<div class="card-row"><b>${i + 1}. Str. ${esc(s.strecke)} · km ${esc(s.km)}</b><br>${esc(s.adresse || s.koordText || '–')}
+        ${G.statusLabel(s) ? `<br><small>${G.statusLabel(s)}</small>` : ''}
         <div class="row"><button data-a="buEdit" data-i="${i}">Bearbeiten</button><button class="fix" data-a="buUp" data-i="${i}" aria-label="nach oben">↑</button><button class="fix" data-a="buDown" data-i="${i}" aria-label="nach unten">↓</button></div></div>`).join('')}
       <button class="wide" data-a="buEdit" data-i="-1">＋ Bahnübergang</button>
+    </section>
+    <section><h2>DB-Abgleich (Strecke + km)</h2>
+      <p class="muted" id="dbState">Prüfe vorhandene DB-Daten …</p>
+      <label class="filebtn wide">DB-InfraGO-Datei wählen (.csv / .zip)<input type="file" data-c="dbfile" accept=".csv,.zip"></label>
+      <button class="wide" data-a="dbMatch">Diese Tour abgleichen</button>
+      <small>Treffer sind Vorschläge für die BÜ-Koordinate. Sie gelten erst als bestätigt, wenn Sie das selbst ankreuzen. Übernommene Koordinaten werden zum Navigationsziel, unbestätigte mit Warnhinweis. Eine Zufahrt wird nicht erzeugt.</small>
     </section>
     <button class="primary wide huge" data-a="tourSave">Tour speichern</button>
     <button class="wide" data-a="view" data-v="tours">Abbrechen</button>
     ${t.isNew ? '' : '<button class="danger wide" data-a="tourDelete">Tour löschen</button>'}`;
+    showDbState();
+  }
+
+  /* ---------- DB-InfraGO-Abgleich ---------- */
+
+  async function showDbState() {
+    const db = await getMeta('dbbue').catch(() => null);
+    const el = $('dbState');
+    if (el) el.textContent = db ? `DB-Daten geladen am ${C.deDateTime(db.loadedAt)}: ${db.rows.length} Einträge für Strecke ${db.strecken.join(', ')}.`
+      : 'Noch keine DB-Daten auf diesem Gerät. Quelle: DB InfraGO Open Data, Datei „Infrastrukturdaten.csv.zip“ (CC BY 4.0).';
+  }
+
+  function decodeCsv(buffer) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+    catch (e) { return new TextDecoder('windows-1252').decode(buffer); }
+  }
+
+  async function loadDbFile(file) {
+    readTourFields();
+    const strecken = [...new Set([...S.tours, S.tourEdit].flatMap(t => t.stops.map(s => String(s.strecke || '').trim())).filter(Boolean))];
+    if (!strecken.length) return info('Keine Strecken', 'Zuerst Touren mit Streckennummern laden.');
+    const wait = alertBar('DB-Datei wird gelesen …', 'note');
+    try {
+      let blob = file;
+      if (/\.zip$/i.test(file.name)) {
+        const files = await Zip.read(file);
+        /* nicht „Eisenbahnbrücken“ erwischen: das ZIP enthält mehrere ähnlich benannte Dateien */
+        const name = [...files.keys()].find(n => /Bahn[^/]{0,3}berg[^/]*\.csv$/i.test(n));
+        if (!name) throw new Error('In der ZIP-Datei fehlt „M1 Bahnübergänge.csv“.');
+        blob = await files.get(name)('text/csv');
+      }
+      const rows = G.parseDbCsv(decodeCsv(await blob.arrayBuffer()), strecken);
+      if (!rows.length) throw new Error('Keine Einträge für Ihre Strecken gefunden.');
+      await setMeta('dbbue', { loadedAt: Date.now(), strecken, rows });
+      toast(`${rows.length} DB-Einträge geladen.`);
+    } catch (err) { alertBar('DB-Datei nicht gelesen: ' + err.message); }
+    finally { wait.remove(); showDbState(); }
+  }
+
+  async function dbMatch() {
+    readTourFields();
+    const t = S.tourEdit;
+    const db = await getMeta('dbbue').catch(() => null);
+    if (!db) return info('Keine DB-Daten', 'Zuerst die DB-InfraGO-Datei wählen.');
+    const mapUrl = p => `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}`;
+    let offen = 0;
+    const rows = t.stops.map((s, i) => {
+      const m = G.matchDb(s, db.rows);
+      const head = `<b>km ${esc(s.km)}</b> · ${esc(s.adresse || s.koordText || '')}`;
+      if (m.state === 'keiner') return `<div class="card-row">${head}<br><small>Kein DB-Eintrag${db.strecken.includes(String(s.strecke)) ? '' : ' (Strecke nicht geladen)'}.</small></div>`;
+      if (m.state === 'mehrdeutig') return `<div class="card-row">${head}<br><small>Mehrdeutig (${m.hits.length} Orte) – nicht übernommen. ${m.hits.map((h, k) => `<a href="${esc(mapUrl(h))}" target="_blank" rel="noopener noreferrer">Ort ${k + 1}</a>`).join(' · ')}</small></div>`;
+      const hit = m.hits[0];
+      const link = `<a href="${esc(mapUrl(hit))}" target="_blank" rel="noopener noreferrer">auf Karte ansehen</a>`;
+      const have = G.sanitize(s.geo)?.bue;
+      if (have) return `<div class="card-row">${head}<br><small>BÜ-Koordinate vorhanden · Abweichung zum DB-Eintrag ${Math.round(G.distanceM(have, hit))} m · ${link}</small></div>`;
+      offen++;
+      return `<div class="card-row">${head}<br><small>DB: ${esc(hit.name || 'ohne Name')} · ${link}</small>
+        <label class="check"><input type="checkbox" class="mPick" data-i="${i}" checked>Als Vorschlag übernehmen</label></div>`;
+    }).join('');
+    const box = openModal(`<h2>DB-Abgleich Tour ${esc(t.nr)}</h2>${rows}
+      ${offen ? `<label class="check"><input type="checkbox" id="mSure"><span>Ich habe die ausgewählten Orte auf der Karte geprüft – als <b>bestätigt</b> speichern</span></label>
+        <button class="primary wide huge" id="mOk">Ausgewählte übernehmen</button>` : '<div class="note">Keine neuen Vorschläge.</div>'}
+      <button class="wide" id="mNo">Schließen</button>`);
+    box.querySelector('#mNo').onclick = closeModal;
+    box.querySelector('#mOk')?.addEventListener('click', () => {
+      const sure = box.querySelector('#mSure').checked;
+      let n = 0;
+      box.querySelectorAll('.mPick:checked').forEach(el => {
+        const s = t.stops[+el.dataset.i];
+        const hit = G.matchDb(s, db.rows).hits[0];
+        s.geo = G.sanitize({ ...s.geo, bue: { lat: hit.lat, lon: hit.lon, status: sure ? 'bestaetigt' : 'unbestaetigt', source: 'DB InfraGO (CC BY 4.0)', checkedOn: C.isoDate() } });
+        n++;
+      });
+      closeModal();
+      render();
+      toast(`${n} BÜ-Koordinaten übernommen – bitte „Tour speichern“.`);
+    });
   }
 
   function readTourFields() {
@@ -1052,10 +1231,24 @@
     const t = S.tourEdit;
     const s = i >= 0 ? t.stops[i] : { strecke: '', km: '', bez: '', adresse: '', lat: null, lon: null };
     const field = (id, label, v, mode = 'text') => `<label>${label}<input id="${id}" inputmode="${mode}" value="${esc(v ?? '')}"></label>`;
+    const g = G.sanitize(s.geo) || {};
+    const check = (id, label, on) => `<label class="check"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}>${label}</label>`;
     const box = openModal(`<h2>${i >= 0 ? 'BÜ bearbeiten' : 'Neuer BÜ'}</h2>
       ${field('bStr', 'Streckennummer', s.strecke, 'numeric')}${field('bKm', 'Streckenkilometer', s.km, 'decimal')}
       ${field('bBez', 'Bezeichnung (optional)', s.bez)}${field('bAdr', 'Adresse', s.adresse)}
       ${field('bLat', 'Breitengrad (optional, z. B. 51.9801)', s.lat)}${field('bLon', 'Längengrad (optional, z. B. 7.2951)', s.lon)}
+      <details><summary>Geprüfte Standorte${G.statusLabel(s) ? ' · ' + G.statusLabel(s) : ''}</summary>
+        ${g.warnung ? `<div class="err">${esc(g.warnung)}</div>${check('gWarnOff', 'Warnhinweis ist geklärt – entfernen', false)}` : ''}
+        <h3>BÜ-Koordinate (Navigationsziel und Foto-Prüfung)</h3>
+        ${field('gBueLat', 'Breitengrad', g.bue?.lat)}${field('gBueLon', 'Längengrad', g.bue?.lon)}
+        ${check('gBueOk', 'BÜ-Koordinate bestätigt', g.bue?.status === 'bestaetigt')}
+        <h3>Alternative Zufahrt (nur angeboten, wenn bestätigt oder geprüft)</h3>
+        ${g.zufahrt?.hinweise.length ? `<div class="note">${g.zufahrt.hinweise.map(esc).join('<br>')}</div>` : ''}
+        ${field('gZuLat', 'Breitengrad', g.zufahrt?.lat)}${field('gZuLon', 'Längengrad', g.zufahrt?.lon)}
+        ${check('gZuOk', 'Zufahrt vor Ort bestätigt (selbst angefahren)', g.zufahrt?.status === 'vorort')}
+        ${check('gRecht', 'Hinweis „Zufahrtsberechtigung vor Ort prüfen.“ anzeigen', g.berechtigung)}
+        ${g.sperre ? '<div class="note">Navigation ist gesperrt, bis eine BÜ-Koordinate bestätigt oder eine Zufahrt vor Ort bestätigt ist.</div>' : ''}
+      </details>
       <button class="primary wide huge" id="bOk">Übernehmen</button><button class="wide" id="bNo">Abbrechen</button>
       ${i >= 0 ? '<button class="danger wide" id="bDel">BÜ aus der Tour löschen</button>' : ''}`);
     box.querySelector('#bNo').onclick = closeModal;
@@ -1066,6 +1259,14 @@
       if (!neu.km && !neu.adresse) return alert('Bitte Streckenkilometer oder Adresse angeben.');
       if ((neu.lat === null) !== (neu.lon === null) || Number.isNaN(neu.lat) || Number.isNaN(neu.lon)) return alert('Koordinaten bitte vollständig als Dezimalzahlen angeben.');
       if (neu.lat === null) neu.koordText = '';
+      const geo = readGeo(box, g, num);
+      if (geo === false) return alert('Prüfstandorte bitte vollständig als Dezimalzahlen angeben.');
+      if (i >= 0 && s.geo && C.buKey(neu) !== C.buKey(s)) {
+        if (s.geo.sperre) neu.geo = { sperre: true };   /* Sperre bleibt, bis ein Standort bestätigt ist */
+        else delete neu.geo;
+        alert('Strecke oder km geändert: Die bisherigen Prüfstandorte wurden entfernt.');
+      } else if (geo) neu.geo = geo;
+      else delete neu.geo;
       if (t.stops.some((x, j) => j !== i && C.buKey(x) === C.buKey(neu))) return alert('Dieser Bahnübergang (Strecke + km) ist in der Tour schon vorhanden.');
       if (i >= 0) t.stops[i] = neu; else t.stops.push({ ...neu, id: C.uid('bu') });
       closeModal();
@@ -1077,6 +1278,41 @@
       closeModal();
       render();
     });
+  }
+
+  /* Eingaben der Prüfstandorte übernehmen. false = ungültig, null = keine Angaben. */
+  function readGeo(box, old, num) {
+    const val = id => box.querySelector('#' + id)?.value.trim() ?? '';
+    const on = id => !!box.querySelector('#' + id)?.checked;
+    const read = (latId, lonId) => {
+      if (!val(latId) && !val(lonId)) return null;
+      return G.point({ lat: num(val(latId)), lon: num(val(lonId)) }) || false;
+    };
+    const bue = read('gBueLat', 'gBueLon');
+    const zu = read('gZuLat', 'gZuLon');
+    if (bue === false || zu === false) return false;
+    const moved = (a, b) => !a || a.lat !== b.lat || a.lon !== b.lon;
+    const today = C.isoDate();
+    const geo = {};
+    if (bue) {
+      const status = on('gBueOk') ? 'bestaetigt' : 'unbestaetigt';
+      geo.bue = moved(old.bue, bue) ? { ...bue, status, source: 'Manuell eingegeben', checkedOn: today }
+        : { ...old.bue, status, checkedOn: status === old.bue.status ? old.bue.checkedOn : today };
+    }
+    if (zu) {
+      if (moved(old.zufahrt, zu)) {
+        geo.zufahrt = { ...zu, status: on('gZuOk') ? 'vorort' : 'pruefen', source: 'Manuell eingegeben', checkedOn: today, walkM: 0, hinweise: [] };
+      } else {
+        const before = old.zufahrt.status;
+        const status = on('gZuOk') ? 'vorort' : before === 'vorort' ? 'pruefen' : before;
+        geo.zufahrt = { ...old.zufahrt, status, checkedOn: status === before ? old.zufahrt.checkedOn : today };
+      }
+    }
+    if (on('gRecht')) geo.berechtigung = true;
+    const bestimmt = geo.bue?.status === 'bestaetigt' || geo.zufahrt?.status === 'vorort';
+    if (old.sperre && !bestimmt) geo.sperre = true;
+    if (old.warnung && !on('gWarnOff') && !(old.sperre && bestimmt)) geo.warnung = old.warnung;
+    return G.sanitize(geo);
   }
 
   async function tourSave() {
@@ -1102,6 +1338,7 @@
     try {
       if (/\.json$/i.test(file.name)) {
         const data = JSON.parse(await file.text());
+        if (data.app === 'wdpro' && data.type === 'koordinaten') return importCoords(G.readPackage(data), data.quelle);
         if (data.app !== 'wdpro' || !['stammdaten', 'tour'].includes(data.type) || !Array.isArray(data.tours)
           || data.tours.some(t => !t.nr || !Array.isArray(t.stops))) throw new Error('Keine Winterdienst-Stammdatendatei.');
         incoming = data.tours.map(t => ({ ...t, nr: String(t.nr), fdl: t.fdl || [], auftraege: t.auftraege || {} }));
@@ -1115,12 +1352,18 @@
       }
     } catch (err) { return info('Import nicht möglich', err.message); }
 
+    /* Prüfstandorte aus fremden Dateien immer prüfen: Unbekanntes gilt als unbestätigt. */
+    incoming.forEach(t => t.stops.forEach(s => {
+      if (!s.geo) return;
+      const geo = G.sanitize(s.geo);
+      if (geo) s.geo = geo; else delete s.geo;
+    }));
     const preview = C.mergeTours(S.tours, incoming, false).report;
     const total = incoming.reduce((n, t) => n + t.stops.length, 0);
     const box = openModal(`<h2>Import prüfen</h2>
       <p>In der Datei: <b>${incoming.length} Touren, ${total} BÜ</b><br>
       Neue Touren: <b>${preview.neueTouren.length}</b> · neue BÜ: <b>${preview.neueBu}</b><br>
-      Unverändert: ${preview.unveraendert} · geändert: ${preview.geaendert.length} · Dubletten übersprungen: ${preview.dubletten}</p>
+      Unverändert: ${preview.unveraendert} · geändert: ${preview.geaendert.length} · Dubletten übersprungen: ${preview.dubletten}${preview.geoNeu ? `<br>Prüfstandorte neu: <b>${preview.geoNeu}</b>` : ''}</p>
       ${preview.geaendert.length ? `<details><summary>Abweichungen anzeigen</summary>${preview.geaendert.slice(0, 80).map(g => `<p><small>Tour ${esc(g.tour)} km ${esc(g.km)}: ${esc(g.felder.join(', '))} · „${esc(g.alt)}“ → „${esc(g.neu)}“</small></p>`).join('')}</details>
         <label class="check"><input type="checkbox" id="iOver">Geänderte Angaben aus der Datei übernehmen</label>` : ''}
       ${warnings.length ? `<details><summary>Hinweise (${warnings.length})</summary>${warnings.map(w => `<p><small>${esc(w)}</small></p>`).join('')}</details>` : ''}
@@ -1156,6 +1399,42 @@
         closeModal();
         render(true);
         toast(`Import abgeschlossen: ${S.tours.length} Touren vorhanden.`);
+      } catch (err) { closeModal(); alertBar('Import fehlgeschlagen: ' + err.message); }
+    };
+  }
+
+  /* Nur Koordinaten: ergänzt das Feld „geo“ vorhandener BÜ, alles andere bleibt unberührt. */
+  function importCoords(incoming, quelle) {
+    const preview = G.applyPackage(S.tours, incoming, false).report;
+    const total = incoming.reduce((n, t) => n + t.stops.length, 0);
+    const box = openModal(`<h2>Koordinaten prüfen</h2>
+      <p>Touren in der Datei: <b>${esc(incoming.map(t => t.nr).join(', '))}</b> · ${total} BÜ<br>
+      Neu: <b>${preview.neu}</b> · abweichend: ${preview.abweichend} · gleich: ${preview.gleich}${preview.geschuetzt ? ` · vor Ort bestätigt und geschützt: ${preview.geschuetzt}` : ''}</p>
+      ${quelle ? `<p><small>Quelle: ${esc(quelle)}</small></p>` : ''}
+      ${preview.fehlend.length ? `<div class="note">Nicht in den Stammdaten dieses Modus (${preview.fehlend.length}): ${esc(preview.fehlend.slice(0, 30).join(' · '))}</div>` : ''}
+      ${preview.abweichend ? '<label class="check"><input type="checkbox" id="iOver">Abweichende Koordinaten aus der Datei übernehmen</label>' : ''}
+      <label class="check"><input type="checkbox" id="iBoth" checked>In Test- und Einsatzmodus laden</label>
+      <button class="primary wide huge" id="iOk">Koordinaten übernehmen</button><button class="wide" id="iNo">Abbrechen</button>`);
+    box.querySelector('#iNo').onclick = closeModal;
+    box.querySelector('#iOk').onclick = async () => {
+      const over = !!box.querySelector('#iOver')?.checked;
+      const both = box.querySelector('#iBoth').checked;
+      box.querySelector('#iOk').disabled = true;
+      try {
+        const targets = [S.db];
+        if (both) targets.push(await DB.open(TEST ? 'einsatz' : 'test'));
+        const done = [];
+        for (const db of targets) {
+          const res = G.applyPackage(await db.all('tours'), incoming, over);
+          for (const nr of res.report.touren) await db.put('tours', res.tours.find(t => String(t.nr) === nr));
+          done.push(res.report);
+        }
+        await loadTours();
+        closeModal();
+        render(true);
+        const r = done[0];
+        info('Koordinaten übernommen', `${r.neu} neu, ${over ? r.abweichend : 0} ersetzt, ${r.fehlend.length} ohne passenden BÜ.`
+          + (r.neu + r.gleich + r.abweichend ? '' : '\n\nDie Tour ist in diesem Modus noch nicht geladen. Zuerst die Stammdaten importieren.'));
       } catch (err) { closeModal(); alertBar('Import fehlgeschlagen: ' + err.message); }
     };
   }
@@ -1244,6 +1523,11 @@
       <p id="storageInfo" class="muted"></p></section>
       <section><h2>Auf dem iPhone installieren</h2>
         <p>1. Adresse in <b>Safari</b> öffnen.<br>2. Teilen-Symbol → <b>„Zum Home-Bildschirm“</b>.<br>3. App über das neue Symbol starten.<br>4. <b>Erst dort</b> Stammdaten laden – Safari und App haben getrennte Speicher.<br>5. Einmal im Flugmodus starten und prüfen.</p></section>
+      <section><h2>Standortprüfung</h2>
+        <p>Die Navigation führt zum <b>BÜ-Standort</b>. Eine geprüfte <b>alternative Zufahrt</b> wird zusätzlich angeboten. Unbestätigte Standorte sind mit ⚠ gekennzeichnet; ist ein Standort unbekannt, ist die Navigation gesperrt.</p>
+        <p><b>Die Navigation ist keine Zufahrtserlaubnis.</b> Verkehrszeichen und betriebliche Vorgaben gelten immer.</p>
+        <p>Foto-Prüfung gegen die BÜ-Koordinate: auffällig ab ${G.FAR_M} m; bei GPS ungenauer als ${G.ACC_MAX_M} m keine Aussage.</p>
+        <p class="muted">„Am Schreibtisch geprüft“ heißt: Karten- und Luftbildprüfung, keine Zusage über Zufahrts- oder Halterechte. Daten: DB InfraGO (CC BY 4.0), © OpenStreetMap-Mitwirkende (ODbL), Geobasis NRW.</p></section>
       <section><h2>Wichtig</h2><p>Fotos aus der App-Kamera liegen <b>nur in dieser App</b>, nicht in „Fotos“. Nach jeder Schicht ZIP exportieren. Die App nicht vom Home-Bildschirm löschen, solange Daten darin sind.</p>
         <p>${SAFETY}</p><p class="muted">Version ${VERSION}. Keine Übertragung an Server oder DB-Systeme. Google Maps/Apple Karten erhalten beim Öffnen nur das Fahrziel.</p></section>
       <button class="wide" data-a="view" data-v="home">Zurück</button>`;
@@ -1306,6 +1590,7 @@
     },
     exportMaster,
     makeBackup,
+    dbMatch,
   };
 
   function moveBu(i, d) {
@@ -1318,7 +1603,11 @@
 
   function onChange(el) {
     const c = el.dataset.c;
-    if (c === 'import' || c === 'restore') {
+    if (c === 'dbfile') {
+      const f = el.files[0];
+      el.value = '';
+      if (f) loadDbFile(f);
+    } else if (c === 'import' || c === 'restore') {
       const f = el.files[0];
       el.value = '';
       if (f) (c === 'import' ? importFile : restore)(f);

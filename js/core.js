@@ -220,7 +220,7 @@
       tours: [{
         ...pick(t, ['nr', 'name', 'sammelstelle', 'aimNetz', 'netzbezirk']),
         fdl: (t.fdl || []).map(f => pick(f, ['name', 'tel'])),
-        stops: t.stops.map(s => pick(s, ['id', 'strecke', 'km', 'bez', 'adresse', 'lat', 'lon', 'koordText'])),
+        stops: t.stops.map(s => pick(s, ['id', 'strecke', 'km', 'bez', 'adresse', 'lat', 'lon', 'koordText', 'geo'])),
       }],
     };
   }
@@ -228,7 +228,8 @@
   /* Importierte Touren mit vorhandenen zusammenführen, ohne Dubletten. */
   function mergeTours(existing, incoming, overwrite) {
     const tours = JSON.parse(JSON.stringify(existing));
-    const report = { neueTouren: [], neueBu: 0, geaendert: [], unveraendert: 0, dubletten: 0 };
+    const report = { neueTouren: [], neueBu: 0, geaendert: [], unveraendert: 0, dubletten: 0, geoNeu: 0 };
+    const G = root.Geo;
     for (const inc of incoming) {
       let t = tours.find(x => String(x.nr) === String(inc.nr));
       const isNew = !t;
@@ -246,6 +247,7 @@
         const old = byKey.get(key);
         if (!old) {
           const copy = { ...s, id: s.id || uid('bu') };
+          if (copy.geo && G) { copy.geo = G.sanitize(copy.geo); if (copy.geo) report.geoNeu++; else delete copy.geo; }
           t.stops.push(copy);
           byKey.set(key, copy);
           report.neueBu++;
@@ -253,9 +255,22 @@
         }
         const diff = ['adresse', 'bez', 'lat', 'lon'].filter(f =>
           s[f] != null && s[f] !== '' && String(s[f]) !== String(old[f] ?? ''));
-        if (diff.length) {
-          report.geaendert.push({ tour: t.nr, km: old.km, felder: diff, alt: old.adresse, neu: s.adresse });
-          if (overwrite) diff.forEach(f => { old[f] = s[f]; });
+        /* Prüfstandorte: Fehlendes ergänzen, Abweichendes nur auf Wunsch ersetzen. */
+        let geo = null;
+        const neuGeo = G && G.sanitize(s.geo);
+        if (neuGeo) {
+          if (!old.geo) { old.geo = neuGeo; report.geoNeu++; }
+          else {
+            const next = G.combine(old.geo, neuGeo);
+            if (!G.same(next, old.geo)) geo = next;
+          }
+        }
+        if (diff.length || geo) {
+          report.geaendert.push({ tour: t.nr, km: old.km, felder: geo ? [...diff, 'Prüfstandort'] : diff, alt: old.adresse, neu: s.adresse ?? old.adresse });
+          if (overwrite) {
+            diff.forEach(f => { old[f] = s[f]; });
+            if (geo) old.geo = geo;
+          }
         } else report.unveraendert++;
       }
     }
