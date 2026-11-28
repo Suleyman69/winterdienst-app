@@ -3,7 +3,7 @@
   'use strict';
   const C = window.Core;
   const G = window.Geo;
-  const VERSION = '1.3.0';
+  const VERSION = '1.3.1';
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -740,7 +740,7 @@
         <button class="primary wide huge" data-a="arrive" ${dis}>Jetzt angekommen</button>
         <div class="row"><label>Datum<input type="date" id="rDatum" data-c="when" value="${esc(r.datum || (r.uhrzeit ? e.datum : ''))}" ${dis}></label>
         <label>Ankunftszeit<input type="time" id="rZeit" data-c="when" value="${esc(r.uhrzeit)}" ${dis}></label></div>
-        ${!closed() && navigator.geolocation && !localStorage.getItem('wdpro-gps') ? `<div class="note">GPS-Koordinaten in die Fotobeschriftung aufnehmen? (einmalige Auswahl)
+        ${!closed() && navigator.geolocation && !localStorage.getItem('wdpro-gps') ? `<div class="note">GPS-Standort zu den Fotos speichern? (einmalige Auswahl)
           <div class="row"><button data-a="gpsOn">Standort freigeben</button><button data-a="gpsOff">Ohne GPS</button></div></div>` : ''}
         ${photoBlock('Vorher', s, closed())}
         <div class="note">Winterdienst nur nach den geltenden Sicherheitsvorgaben. ${SAFETY} Nur an sicherem Standort fotografieren.</div>
@@ -1867,7 +1867,7 @@
     const opt = (v, l) => `<option value="${v}" ${S.settings.navApp === v ? 'selected' : ''}>${l}</option>`;
     $('view').innerHTML = `<section><h2>Einstellungen</h2>
       <label>Navigation öffnen mit<select data-c="navApp">${opt('web', 'Google Maps (Standard-Link)')}${opt('gmaps-app', 'Google Maps App (direkt, muss installiert sein)')}${opt('apple', 'Apple Karten')}</select></label>
-      <label>GPS in Fotobeschriftung<select data-c="gps"><option value="0">Aus</option><option value="1" ${localStorage.getItem('wdpro-gps') === '1' ? 'selected' : ''}>Ein (Standortfreigabe nötig)</option></select></label>
+      <label>GPS bei Fotos speichern<select data-c="gps"><option value="0">Aus</option><option value="1" ${localStorage.getItem('wdpro-gps') === '1' ? 'selected' : ''}>Ein (Standortfreigabe nötig)</option></select></label>
       <p id="storageInfo" class="muted"></p></section>
       <section><h2>Auf dem iPhone installieren</h2>
         <p>1. Adresse in <b>Safari</b> öffnen.<br>2. Teilen-Symbol → <b>„Zum Home-Bildschirm“</b>.<br>3. App über das neue Symbol starten.<br>4. <b>Erst dort</b> Stammdaten laden – Safari und App haben getrennte Speicher.<br>5. Einmal im Flugmodus starten und prüfen.</p></section>

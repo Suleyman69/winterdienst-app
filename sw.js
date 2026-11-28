@@ -1,5 +1,5 @@
 /* Offline-App-Shell. Bei jeder Änderung die Versionsnummer erhöhen (auch in js/app.js). */
-const CACHE = 'wdpro-1.3.0';
+const CACHE = 'wdpro-1.3.1';
 const ASSETS = [
   './', 'index.html', 'app.css', 'manifest.webmanifest',
   'vendor/fflate.min.js', 'vendor/jspdf.umd.min.js',

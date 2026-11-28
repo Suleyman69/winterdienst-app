@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   const C = window.Core;
+  const TEST_TEXT = 'TEST – KEIN OFFIZIELLER NACHWEIS';
 
   function gpsText(p) {
     const g = p.gps;
@@ -17,36 +18,17 @@
     return `Aufnahme: ${C.deDateTime(p.takenAt)} Uhr${note}`;
   }
 
-  /* Nur ein gesichertes Aufnahmedatum (Foto-Metadaten oder Kamera der App), nie die Dateizeit. */
-  function dateText(p) {
-    const unsure = !p.takenAt || /Dateizeitstempel|unbekannt/.test(p.takenSource || 'unbekannt');
-    return unsure ? 'nicht gesichert' : C.deDate(C.isoDate(new Date(p.takenAt)));
-  }
-
+  /* Im Bild stehen nur Tour, BÜ und Kilometer (plus TEST-Hinweis im Testmodus). */
   function content(e, p) {
     const i = e.stops.findIndex(s => s.id === p.buId);
     const s = e.stops[i] || {};
-    const nr = C.pad(i + 1);
-    return {
-      test: e.mode === 'test',
-      kind: p.kind.toUpperCase(),
-      head: `BÜ ${nr} · km ${s.km || '–'}`,
-      body: [
-        `Aufnahmedatum: ${dateText(p)}`,
-        `Tour ${e.tourNr}${e.tourName ? ' – ' + e.tourName : ''}`,
-        `Auftragsnummer: ${e.auftragsnummer || 'nicht angegeben'}`,
-        `Strecke ${s.strecke || '–'} · BÜ ${nr} · km ${s.km || '–'}`,
-        s.adresse ? `Adresse: ${s.adresse}` : s.koordText ? `Standortangabe: ${s.koordText}` : 'Adresse: nicht hinterlegt',
-        gpsText(p),
-        `Vorarbeiter: ${e.vorarbeiter || 'nicht angegeben'}`,
-      ],
-    };
+    return { test: e.mode === 'test', head: `Tour ${e.tourNr} · BÜ ${C.pad(i + 1)} · km ${s.km || '–'}` };
   }
 
   /* Der vollständige Text, der in die Pixel geschrieben wird. */
   function lines(e, p) {
     const c = content(e, p);
-    return [c.head, c.kind, ...(c.test ? ['TEST – KEIN OFFIZIELLER NACHWEIS'] : []), ...c.body];
+    return [c.head, ...(c.test ? [TEST_TEXT] : [])];
   }
 
   function load(blob) {
@@ -61,7 +43,7 @@
 
   const MAX_EDGE = 2048, QUALITY = 0.88;
 
-  /* Neue JPEG-Datei: Kopfbalken ÜBER dem Bild, Angaben UNTER dem Bild (verdeckt nichts).
+  /* Neue JPEG-Datei: Kopfbalken ÜBER dem Bild (verdeckt nichts).
      strict: Fehler statt Platzhalter, wenn das Bild nicht lesbar ist. */
   async function label(e, p, opt = {}) {
     await Pdf.load();
@@ -77,41 +59,28 @@
     const font = (px, bold) => `${bold ? 'bold ' : ''}${px}px WDForm, Arial, sans-serif`;
     const pad = Math.round(width * 0.018);
     const small = Math.round(width * 0.031);
-    const step = Math.round(small * 1.32);
-    const topH = Math.round(width * 0.115);
+    const headH = Math.round(width * 0.115);
+    const topH = headH + (info.test ? Math.round(small * 1.7) : 0);
 
-    const rows = [];
-    const wrap = (text, bold, color) => {
-      g.font = font(small, bold);
-      let row = '';
-      for (const word of text.split(' ')) {
-        const t = row ? row + ' ' + word : word;
-        if (!row || g.measureText(t).width <= width - 2 * pad) row = t;
-        else { rows.push([row, bold, color]); row = word; }
-      }
-      rows.push([row, bold, color]);
-    };
     c.width = width;
-    if (info.test) wrap('TEST – KEIN OFFIZIELLER NACHWEIS', true, '#c00000');
-    info.body.forEach(text => wrap(text, false, '#000'));
-    c.height = topH + ih + rows.length * step + 2 * pad;
+    c.height = topH + ih;
     g.fillStyle = '#fff';
     g.fillRect(0, 0, c.width, c.height);
 
     g.fillStyle = '#16334e';
-    g.fillRect(0, 0, width, topH);
+    g.fillRect(0, 0, width, headH);
     g.textBaseline = 'middle';
-    let kindSize = Math.round(topH * 0.58);
-    g.font = font(kindSize, true);
-    const boxW = Math.ceil(g.measureText(info.kind).width) + 2 * pad;
-    g.fillStyle = info.kind === 'VORHER' ? '#ffc247' : '#8be0a8';
-    g.fillRect(width - boxW - pad, pad, boxW, topH - 2 * pad);
-    g.fillStyle = '#0b1a2b';
-    g.fillText(info.kind, width - boxW, topH / 2);
-    let headSize = kindSize;
-    for (g.font = font(headSize, true); headSize > 20 && g.measureText(info.head).width > width - boxW - 4 * pad; g.font = font(--headSize, true));
+    g.textAlign = 'center';
+    let headSize = Math.round(headH * 0.6);
+    for (g.font = font(headSize, true); headSize > 20 && g.measureText(info.head).width > width - 2 * pad; g.font = font(--headSize, true));
     g.fillStyle = '#fff';
-    g.fillText(info.head, pad, topH / 2);
+    g.fillText(info.head, width / 2, headH / 2);
+    if (info.test) {
+      g.font = font(small, true);
+      g.fillStyle = '#c00000';
+      g.fillText(TEST_TEXT, width / 2, headH + (topH - headH) / 2);
+    }
+    g.textAlign = 'left';
     g.textBaseline = 'alphabetic';
 
     if (im) g.drawImage(im, Math.round((width - iw) / 2), topH, iw, ih);
@@ -119,11 +88,6 @@
       g.fillStyle = '#000'; g.font = font(small, true);
       g.fillText('Bild nicht darstellbar – Original im ZIP: ' + p.name, pad, topH + 150);
     }
-    rows.forEach(([text, bold, color], n) => {
-      g.font = font(small, bold);
-      g.fillStyle = color;
-      g.fillText(text, pad, topH + ih + pad + small + n * step);
-    });
     const blob = await new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('Beschriftung fehlgeschlagen')), 'image/jpeg', QUALITY));
     const size = { w: c.width, h: c.height, top: topH, imageW: iw, imageH: ih };
     c.width = c.height = 0;
@@ -186,10 +150,11 @@
         const p = g.list[n];
         const l = labelled?.get(p.id) || await label(e, p);
         const x = 10 + (n % 2) * 97, y = 31 + Math.floor((n % 4) / 2) * 128;
-        const scale = Math.min(93 / l.w, 120 / l.h);
+        const scale = Math.min(93 / l.w, 116 / l.h);
         doc.addImage(await dataUrl(l.blob), 'JPEG', x + (93 - l.w * scale) / 2, y, l.w * scale, l.h * scale, p.id, 'FAST');
-        write(p.name, x, y + 124, 6.5);
-        write(timeText(p), x, y + 127, 6.5);
+        write(`${p.kind.toUpperCase()} · ${p.name}`, x, y + 119, 6.5, true);
+        write(timeText(p), x, y + 122, 6.5);
+        write(gpsText(p), x, y + 125, 6.5);
       }
     }
     const gaps = groups.map(g => ({ g, m: ['Vorher', 'Nachher'].filter(k => !g.list.some(p => p.kind === k)) })).filter(x => x.m.length);
