@@ -3,7 +3,7 @@
   'use strict';
   const C = window.Core;
   const G = window.Geo;
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -25,7 +25,9 @@
     db: null, tours: [], defaults: {}, logo: '', settings: { navApp: 'web' }, einsaetze: [],
     activeId: null, e: null, photos: [], view: 'home', tab: 'arbeit', draft: null,
     queue: Promise.resolve(), busy: 0, urls: [], photoCtx: null, tourEdit: null,
+    ex: null, stack: [], undo: [], formDirty: false, tourSnap: null, leaving: false,
   };
+  let FX; /* AEP-W2 Fotoexport (js/fotoexport.js) */
 
   /* ---------- Meldungen und Dialoge ---------- */
 
@@ -46,12 +48,15 @@
     $('modal').replaceChildren();
     document.body.style.overflow = '';
   }
-  function openModal(html) {
+  /* backSel: Knopf, den „‹ Zurück“ oben im Dialog auslöst. */
+  function openModal(html, backSel = '') {
     const m = $('modal');
-    m.innerHTML = `<div class="box" role="dialog" aria-modal="true">${html}</div>`;
+    m.innerHTML = `<div class="box" role="dialog" aria-modal="true">${backSel ? '<button type="button" class="back">‹ Zurück</button>' : ''}${html}</div>`;
     m.hidden = false;
     document.body.style.overflow = 'hidden';
-    return m.firstElementChild;
+    const box = m.firstElementChild;
+    if (backSel) box.querySelector('.back').onclick = () => box.querySelector(backSel)?.click();
+    return box;
   }
   function ask(title, text, okLabel = 'Ja', cancelLabel = 'Abbrechen', okClass = 'primary') {
     return new Promise(resolve => {
@@ -113,7 +118,14 @@
     const top = $('top');
     top.className = TEST ? 'test' : '';
     $('badge').textContent = TEST ? 'TESTMODUS' : 'EINSATZ';
-    $('title').textContent = S.view === 'work' && S.e ? `Tour ${S.e.tourNr} · ${C.deDate(S.e.datum)}` : 'Winterdienst Pro';
+    $('title').textContent = S.view === 'work' && S.e ? `Tour ${S.e.tourNr} · ${C.deDate(S.e.datum)}`
+      : S.view === 'export' ? 'AEP-W2 Fotoexport' : 'Winterdienst Pro';
+    toolbar();
+  }
+
+  function toolbar() {
+    $('backBtn').disabled = S.view === 'home';
+    $('undoBtn').disabled = !S.undo.length || !!S.draft;
   }
 
   function render(scrollTop = false) {
@@ -122,16 +134,220 @@
     chrome();
     $('dock').hidden = true;
     document.body.classList.remove('has-dock');
-    const views = { home, form, work, tours, tour, backup, help };
+    const views = { home, form, work, tours, tour, backup, help, export: () => FX.render() };
     views[S.view]();
     if (scrollTop) window.scrollTo(0, 0);
   }
 
-  function go(view) {
+  /* ---------- Navigation: Zurück, Startseite, Neu laden ---------- */
+
+  const here = () => ({
+    view: S.view, tab: S.view === 'work' ? S.tab : null,
+    einsatzId: S.view === 'work' ? S.e?.id : null, formEdit: S.view === 'form' && !!S.formEdit,
+    ex: S.view === 'export' ? { ...S.ex } : null,
+  });
+  const sameScreen = (a, b) => !!a && !!b && a.view === b.view && a.tab === b.tab && a.einsatzId === b.einsatzId
+    && a.formEdit === b.formEdit && a.ex?.id === b.ex?.id && a.ex?.i === b.ex?.i;
+
+  /* Verlauf: Die Rückkehr zum vorigen Bildschirm nimmt den Eintrag zurück, statt ihn zu verdoppeln. */
+  function track(from, replace) {
+    const to = here();
+    if (to.view === 'home') { S.stack = []; return; }
+    if (sameScreen(S.stack[S.stack.length - 1], to)) S.stack.pop();
+    else if (!replace && !sameScreen(from, to)) S.stack.push(from);
+    if (S.stack.length > 60) S.stack.shift();
+  }
+
+  function go(view, { replace = false } = {}) {
+    const from = here();
+    if (from.view === 'tour' && view !== 'tour') leaveEditor();
     S.view = view;
     S.draft = null;
+    S.formDirty = false;
+    track(from, replace);
     closeModal();
     render(true);
+  }
+
+  async function show(state, { replace = false } = {}) {
+    const from = here();
+    if (from.view === 'tour') leaveEditor();
+    S.view = state.view;
+    S.ex = state.ex;
+    S.draft = null;
+    try { await FX.load(); }
+    catch (err) { alertBar('Fotos konnten nicht geladen werden: ' + err.message); }
+    track(from, replace);
+    closeModal();
+    render(true);
+  }
+  const openExport = (id = null, i = null) => show({ view: 'export', ex: { id, i } });
+
+  function setTab(t) {
+    const from = here();
+    S.tab = t;
+    S.draft = null;
+    track(from);
+    render(true);
+  }
+
+  const DRAFT_FIELDS = ['datum', 'uhrzeit', 'geraeumt', 'gestreut', 'kontrolliert', 'notiz'];
+
+  function dirty() {
+    if (S.view === 'form') return S.formDirty;
+    if (S.view === 'tour' && S.tourEdit && $('tName')) {
+      readTourFields();
+      return JSON.stringify(S.tourEdit) !== S.tourSnap;
+    }
+    if (S.view === 'work' && S.draft) {
+      const old = record(S.draft.buId);
+      return DRAFT_FIELDS.some(f => old[f] !== S.draft.rec[f]);
+    }
+    return false;
+  }
+
+  async function mayLeave() {
+    if (!dirty()) return true;
+    return ask('Ungespeicherte Änderungen', 'Diese Änderungen sind noch nicht gespeichert und gehen sonst verloren.', 'Verwerfen', 'Weiter bearbeiten', 'danger');
+  }
+  const guarded = fn => async (el, ev) => { if (await mayLeave()) await fn(el, ev); };
+
+  async function back() {
+    if (S.view === 'home' || !await mayLeave()) return;
+    const p = S.stack.pop() || { view: 'home' };
+    if (S.view === 'tour') leaveEditor();
+    S.draft = null;
+    S.formDirty = false;
+    S.formEdit = false;
+    S.view = p.view;
+    if (p.view === 'work') {
+      const e = byId(p.einsatzId);
+      if (!e) S.view = 'home';
+      else {
+        if (S.e?.id !== e.id) S.photos = await S.db.photos(e.id);
+        S.e = e;
+        S.tab = p.tab || 'arbeit';
+      }
+    } else if (p.view === 'export') {
+      S.ex = p.ex;
+      await FX.load();
+    } else if (p.view === 'form') {
+      S.formEdit = p.formEdit && !!S.e;
+    } else if (p.view === 'tour') S.view = 'tours';
+    if (S.view === 'home') S.stack = [];
+    closeModal();
+    render(true);
+  }
+
+  async function goHome() {
+    if (!await mayLeave()) return;
+    S.formEdit = false;
+    go('home');
+  }
+
+  /* Liest den angezeigten Bildschirm neu aus dem Speicher des Geräts. */
+  async function reloadScreen() {
+    if (S.busy) return info('Bitte warten', 'Es wird noch gespeichert.');
+    if (!await mayLeave()) return;
+    const y = window.scrollY;
+    await S.queue;
+    await loadTours();
+    S.einsaetze = await S.db.all('einsaetze');
+    S.defaults = await getMeta('defaults') || {};
+    S.logo = await getMeta('logo') || '';
+    S.settings = await getMeta('settings') || S.settings;
+    S.draft = null;
+    S.formDirty = false;
+    if (S.e) {
+      const e = byId(S.e.id);
+      if (e) { S.e = e; S.photos = await S.db.photos(e.id); }
+      else { S.e = null; if (S.view === 'work') S.view = 'home'; }
+    }
+    if (S.view === 'tour') {
+      leaveEditor();
+      const t = S.tours.find(x => x.nr === S.tourEdit.nr);
+      S.tourSnap = null;
+      if (S.tourEdit.isNew) S.tourEdit = blankTour();
+      else if (t) S.tourEdit = clone(t);
+      else S.view = 'tours';
+    }
+    if (S.view === 'export') await FX.load();
+    closeModal();
+    render();
+    window.scrollTo(0, y);
+    navigator.serviceWorker?.getRegistration?.().then(r => r?.update()).catch(() => {});
+    toast('Neu geladen.');
+  }
+
+  async function refresh() {
+    if (S.view === 'export') await FX.load();
+    render();
+  }
+
+  /* ---------- Rückgängig ---------- */
+  /* Nur für diese Sitzung. Jede Rücknahme wird im Protokoll festgehalten; nichts wird endgültig gelöscht. */
+
+  const byId = id => S.einsaetze.find(x => x.id === id);
+  const buText = (e, buId) => {
+    const i = e.stops.findIndex(s => s.id === buId);
+    return `Tour ${e.tourNr}, BÜ ${C.pad(i + 1)}, km ${e.stops[i]?.km || '–'}`;
+  };
+
+  function pushUndo(label, run, { einsatzId = null, buId = null, kind = 'data', tag = '' } = {}) {
+    S.undo.push({ label, run, einsatzId, buId, kind, tag });
+    if (S.undo.length > 30) S.undo.shift();
+    toolbar();
+  }
+  function dropUndo(test) {
+    S.undo = S.undo.filter(u => !test(u));
+    toolbar();
+  }
+  const leaveEditor = () => dropUndo(u => u.kind === 'editor');
+
+  /* Vor einer Änderung an einem BÜ aufrufen: merkt sich die bisherigen Werte der Felder. */
+  function undoRecord(e, buId, fields, label, { tag = '', kind = 'data' } = {}) {
+    const top = S.undo[S.undo.length - 1];
+    if (tag && top?.tag === tag) return;
+    const r = e.records[buId] ||= emptyRecord();
+    const old = clone(Object.fromEntries(fields.map(f => [f, r[f] ?? null])));
+    const id = e.id;
+    const where = buText(e, buId);
+    pushUndo(`${label} (${where})`, () => {
+      const now = byId(id);
+      const rec = now.records[buId] ||= emptyRecord();
+      Object.assign(rec, clone(old));
+      const text = `${kind === 'aep' ? 'AEP-W2: ' : ''}Rückgängig: ${label}`;
+      rec.history.push({ at: Date.now(), text });
+      log(now, `${where}: ${text}`);
+      persist(now);
+    }, { einsatzId: id, buId, kind, tag });
+  }
+
+  async function setPhoto(einsatzId, photoId, patch, text) {
+    const shownPhoto = S.photos.find(x => x.id === photoId);
+    const p = shownPhoto || await S.db.get('photos', photoId);
+    if (!p) throw new Error('Foto nicht gefunden');
+    await S.db.put('photos', { ...p, ...patch });
+    Object.assign(p, patch);
+    const e = byId(einsatzId);
+    log(e, text);
+    persist(e);
+  }
+
+  async function undoLast() {
+    const u = S.undo[S.undo.length - 1];
+    if (!u || S.draft) return;
+    if (S.busy) return info('Bitte warten', 'Es wird noch gespeichert.');
+    const e = u.einsatzId && byId(u.einsatzId);
+    if (u.einsatzId && !e) { S.undo.pop(); return toolbar(); }
+    if (e && e.status !== 'aktiv' && u.kind !== 'aep') return info('Einsatz beendet', 'Zum Ändern zuerst unter „Abschluss“ wieder öffnen.');
+    if (u.kind === 'stamm' && S.view === 'tour') return info('Tour wird bearbeitet', 'Bitte zuerst die Tourbearbeitung speichern oder verlassen.');
+    if (!await ask('Rückgängig machen?', u.label, 'Rückgängig machen')) return;
+    S.undo.pop();
+    try { await u.run(); }
+    catch (err) { return alertBar('Rückgängig nicht möglich: ' + err.message); }
+    await refresh();
+    toast('Rückgängig gemacht.');
   }
 
   const blobUrl = b => { const u = URL.createObjectURL(b); S.urls.push(u); return u; };
@@ -157,6 +373,8 @@
       <section>
         ${active ? `<button class="primary wide huge" data-a="open" data-id="${esc(active.id)}">▶ Einsatz fortsetzen: Tour ${esc(active.tourNr)} · ${C.deDate(active.datum)}</button>` : ''}
         <button class="${active ? '' : 'primary'} wide huge" data-a="new" ${S.tours.length ? '' : 'disabled'}>＋ Neuer Einsatz</button>
+        <button class="wide huge" data-a="export">AEP-W2 Fotoexport</button>
+        ${FX.aepLink('wide')}
       </section>
       <section><h2>${TEST ? 'Test-Einsätze' : 'Einsatzarchiv'}</h2>
         ${list.length ? list.map(x => {
@@ -166,6 +384,7 @@
         }).join('') : '<p class="muted">Noch keine Einsätze.</p>'}
       </section>
       <section class="stack">
+        ${S.tours.length ? '<label class="filebtn">Datei laden / Importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>' : ''}
         <button data-a="view" data-v="tours">Touren &amp; Stammdaten (${S.tours.length})</button>
         <button data-a="view" data-v="backup">Datensicherung</button>
         <button data-a="view" data-v="help">Einstellungen &amp; Hilfe</button>
@@ -184,7 +403,7 @@
         const names = await caches.keys();
         const name = names.find(n => n === 'wdpro-' + VERSION);
         const n = name ? (await (await caches.open(name)).keys()).length : 0;
-        ok = n >= 19 && !!navigator.serviceWorker.controller;
+        ok = n >= 20 && !!navigator.serviceWorker.controller;
         text = ok ? '✓ Offline bereit – die App startet auch ohne Netz.'
           : 'Offline wird vorbereitet … App einmal mit Netz öffnen, schließen und erneut öffnen.';
       }
@@ -199,6 +418,7 @@
     if (m === 'einsatz' && !await ask('Einsatzmodus starten?', 'Ab jetzt werden echte Einsatzdaten erfasst. Testdaten bleiben getrennt und erscheinen dort nicht.', 'Einsatzmodus starten', 'Abbrechen', 'good')) return;
     await S.queue;
     localStorage.setItem('wdpro-mode', m);
+    S.leaving = true;
     location.reload();
   }
 
@@ -210,7 +430,7 @@
     await S.db.clear('photos');
     await S.db.del('meta', 'activeId');
     localStorage.removeItem(JOURNAL);
-    S.einsaetze = []; S.e = null; S.activeId = null; S.photos = [];
+    S.einsaetze = []; S.e = null; S.activeId = null; S.photos = []; S.undo = []; S.stack = [];
     render(true);
     toast('Testdaten gelöscht.');
   }
@@ -270,6 +490,8 @@
       <button class="primary wide huge" type="submit">${edit ? 'Änderungen speichern' : 'Einsatz starten'}</button>
       <button type="button" class="wide" data-a="${edit ? 'backWork' : 'view'}" data-v="home">Abbrechen</button>
     </form>`;
+    S.formDirty = false;
+    for (const type of ['input', 'change']) $('f').addEventListener(type, () => { S.formDirty = true; });
 
     let autoNr = '';
     const tourNow = () => S.tours.find(t => t.nr === $('tourNr').value);
@@ -331,13 +553,12 @@
         persist();
       }
       S.formEdit = false;
-      S.view = 'work';
-      return render(true);
+      return go('work');
     }
 
     const twin = S.einsaetze.find(x => x.tourNr === tourNr && x.datum === data.datum);
     if (twin && !await ask('Einsatz existiert bereits', `Für Tour ${tourNr} am ${C.deDate(data.datum)} gibt es schon einen Einsatz.`, 'Zusätzlichen Einsatz anlegen', 'Vorhandenen öffnen', 'warnbtn')) {
-      return openEinsatz(twin.id);
+      return openEinsatz(twin.id, { replace: true });
     }
     if (!tourData || !tourData.stops.length) return info('Keine BÜ', 'Diese Tour enthält keine Bahnübergänge.');
     const stops = clone(tourData.stops);
@@ -352,12 +573,13 @@
     const { done } = persist(e);
     if (!await done) return;
     navigator.storage?.persist?.().catch(() => {});
-    await openEinsatz(e.id);
+    await openEinsatz(e.id, { replace: true });
   }
 
-  async function openEinsatz(id) {
+  async function openEinsatz(id, { replace = false } = {}) {
     const e = S.einsaetze.find(x => x.id === id);
     if (!e) return;
+    const from = here();
     let photos;
     try { photos = await S.db.photos(id); }
     catch (err) { photos = []; alertBar('Fotos konnten nicht geladen werden: ' + err.message); }
@@ -366,6 +588,8 @@
     S.draft = null;
     S.view = 'work';
     S.tab = 'arbeit';
+    S.formDirty = false;
+    track(from, replace);
     if (e.status === 'aktiv') {
       S.activeId = id;
       await setMeta('activeId', id).catch(() => {});
@@ -385,15 +609,16 @@
       ${closed() ? '<div class="note"><b>Einsatz beendet.</b> Zum Korrigieren unter „Abschluss“ wieder öffnen.</div>' : ''}
       <div id="progressText"><small><b>${c.done} / ${c.total}</b> abgeschlossen${TEST ? ' · TEST' : ''} · ${e.richtung === 'rueck' ? 'Rückwärts' : 'Vorwärts'}</small>
       <progress max="${c.total}" value="${c.done}"></progress></div>
+      <button class="wide exline" data-a="exTourHere">${(t => `📤 Fotos komplett ${t.complete}/${t.total} · mit Lücken ${t.missingBu} · Übertragung offen ${t.pending}`)(C.tourStatus(e, S.photos))}</button>
       <div id="tabBody"></div>`;
     ({ arbeit: tabWork, liste: tabList, kontakte: tabContacts, abschluss: tabFinish })[S.tab]();
   }
 
   /* Ein laufender Einsatz nutzt den aktuellen Prüfstand der Stammdaten (nur Anzeige, nichts wird
      in den Einsatz geschrieben). Beendete Einsätze behalten ihren Stand. */
-  function withGeo(s) {
-    if (!s || !S.e || S.e.status !== 'aktiv') return s;
-    const m = S.tours.find(t => String(t.nr) === String(S.e.tourNr))?.stops.find(x => C.buKey(x) === C.buKey(s));
+  function withGeo(s, e = S.e) {
+    if (!s || !e || e.status !== 'aktiv') return s;
+    const m = S.tours.find(t => String(t.nr) === String(e.tourNr))?.stops.find(x => C.buKey(x) === C.buKey(s));
     return m ? { ...s, geo: m.geo } : s;
   }
   const planFor = s => G.navPlan(withGeo(s));
@@ -525,13 +750,16 @@
         <label>Notiz (optional)<textarea id="rNotiz" data-c="note" rows="2" ${dis}>${esc(r.notiz)}</textarea></label>
         <label class="check ${saved.aep ? 'on' : ''}"><input type="checkbox" data-c="aep" ${saved.aep ? 'checked' : ''} ${closed() ? 'disabled' : ''}>Fotos in AEP-W2 übermittelt</label>
         <small>Nur ankreuzen, wenn wirklich übermittelt. Die App überträgt nichts an DB-Systeme.${saved.aepAt ? ' Bestätigt: ' + C.deDateTime(saved.aepAt) : ''}</small>
-        ${anyPhoto ? '<button class="wide" data-a="sharePhotos">Fotos dieses BÜ teilen / sichern</button><button class="wide" data-a="shareLabelled">Beschriftete Kopien teilen / sichern</button>' : ''}
+        ${C.buStatus(saved, photosOf(s.id, null, true)).changed ? '<div class="note">Fotos wurden nach der Bestätigung geändert – Übertragung erneut prüfen.</div>' : ''}
+        <button class="primary wide huge" data-a="exHere">AEP-W2 Fotoexport – dieser BÜ</button>
+        ${anyPhoto ? '<button class="wide" data-a="sharePhotos">Originalfotos dieses BÜ teilen / sichern</button>' : ''}
+        ${correcting ? '' : '<button class="wide" data-a="save">Speichern</button>'}
         ${correcting ? `<button class="good wide huge" data-a="saveCorrection">Korrektur speichern</button>
           <button class="wide" data-a="cancelCorrection">Abbrechen</button>
           ${saved.done ? '<button class="danger wide" data-a="reopenStop">Als offen markieren</button>' : ''}`
         : saved.done ? `<button class="warnbtn wide huge" data-a="correct" ${closed() ? 'disabled' : ''}>Korrigieren</button>`
           : closed() ? '' : nextWarn(e.stops[nextI]) + navLink(e.stops[nextI], 'good wide huge', completeLabel(e.stops[nextI], nextI), 'data-a="complete"')}
-        <div class="row"><button data-a="step" data-d="-1">‹ Zurück</button><button data-a="step" data-d="1">Weiter ohne Abschluss ›</button></div>
+        <div class="row"><button data-a="step" data-d="-1">‹ Vorheriger BÜ</button><button data-a="step" data-d="1">Weiter ohne Abschluss ›</button></div>
         ${saved.history.length ? `<details><summary>Änderungsverlauf (${saved.history.length})</summary>${saved.history.map(h =>
           `<p><small><b>${C.deDateTime(h.at)}</b> · ${esc(h.text)}</small></p>`).join('')}</details>` : ''}
       </section>`;
@@ -555,7 +783,7 @@
       const what = [r.geraeumt && 'geräumt', r.gestreut && 'gestreut', r.kontrolliert && 'kontrolliert'].filter(Boolean).join(', ');
       return `<button class="item ${i === e.currentIndex ? 'current' : ''} ${r.done ? 'done' : ''}" data-a="jump" data-i="${i}">
         <b>${i + 1}. km ${esc(s.km)}</b> · ${r.done ? `✓ ${esc(r.uhrzeit)} ${what}` : 'offen'}<br>${esc(s.adresse || s.koordText)}<br>
-        <small>Fotos: ${v} vorher / ${n} nachher${r.aep ? ' · AEP-W2 ✓' : ''}${G.statusLabel(withGeo(s)) ? '<br>' + G.statusLabel(withGeo(s)) : ''}</small></button>`;
+        <small>Fotos: ${v} vorher / ${n} nachher${(st => st.transferred ? ' · AEP-W2 ✓' : st.changed ? ' · AEP-W2 prüfen' : '')(C.buStatus(r, photosOf(s.id, null, true)))}${G.statusLabel(withGeo(s)) ? '<br>' + G.statusLabel(withGeo(s)) : ''}</small></button>`;
     }).join('')}</section>`;
   }
 
@@ -606,6 +834,8 @@
         <button class="primary wide huge" data-a="pdf">Arbeitsnachweis (A4-PDF)</button>
         <button class="primary wide huge" data-a="photoPdf">Fotodokumentation (PDF)</button>
         <button class="wide huge" data-a="zip">Fotos &amp; Protokoll als ZIP</button>
+        <button class="primary wide huge" data-a="exTourHere">AEP-W2 Fotoexport (einzelne JPEGs)</button>
+        ${FX.aepLink()}
         <small>${S.photos.filter(p => !p.removedAt).length} Fotos nur auf diesem Gerät. Nach der Schicht ZIP exportieren und in „Dateien“ sichern.${e.zipExportedAt ? ' Letzter ZIP-Export: ' + C.deDateTime(e.zipExportedAt) : ''}</small>
         <p><small>Die Liste ist bei Verfügbarkeit der AEP-W2 über diese zu erfassen/übermitteln.</small></p>
       </section>
@@ -651,6 +881,8 @@
       if (!drawing) return;
       drawing = false;
       if (!moved) return;
+      /* Nach der Unterschrift nimmt „Rückgängig“ keine früheren Änderungen mehr zurück. */
+      dropUndo(u => u.einsatzId === S.e.id && u.kind !== 'aep');
       S.e.signature = c.toDataURL('image/png');
       S.e.signedAt = Date.now();
       persist();
@@ -669,6 +901,7 @@
     const diff = Math.abs(new Date(C.isoDate(now)) - new Date(S.e.datum)) / 864e5;
     if (!TEST && diff > 1 && !await ask('Datum prüfen', `Der Einsatz ist für den ${C.deDate(S.e.datum)} angelegt, heute ist der ${C.deDate(C.isoDate(now))}. Richtiger Einsatz?`, 'Ja, Zeit erfassen')) return;
     const old = r.uhrzeit;
+    if (!S.draft) undoRecord(S.e, stop().id, ['uhrzeit', 'datum', 'angekommenAt'], 'Ankunftszeit erfasst');
     r.uhrzeit = C.hhmm(now);
     r.datum = C.isoDate(now);
     r.angekommenAt = now.getTime();
@@ -701,12 +934,23 @@
       const text = noPhoto.length ? `Foto fehlt: ${noPhoto.join(' und ')}.` : 'Fotos sind lokal gespeichert, die AEP-W2-Übermittlung ist noch nicht bestätigt.';
       const box = openModal(`<h2>${noPhoto.length ? '⚠ Foto fehlt' : 'AEP-W2 offen'}</h2><p>${text}</p>
         ${nextWarn(e.stops[nextI])}${navLink(e.stops[nextI], 'good wide huge', completeLabel(e.stops[nextI], nextI, 'trotzdem'), 'id="mGo"')}
-        <button class="wide" id="mNo">Abbrechen</button>`);
+        <button class="wide" id="mNo">Abbrechen</button>`, '#mNo');
       box.querySelector('#mGo').onclick = event => complete(event, { index: i });
       box.querySelector('#mNo').onclick = closeModal;
       return;
     }
     completing = true;
+    const einsatzId = e.id, buId = s.id, where = buText(e, s.id);
+    pushUndo(`BÜ abgeschlossen (${where})`, () => {
+      const now = byId(einsatzId);
+      const rec = now.records[buId];
+      rec.done = false;
+      rec.doneAt = null;
+      now.currentIndex = i;
+      rec.history.push({ at: Date.now(), text: 'Rückgängig: Abschluss zurückgenommen' });
+      log(now, `${where}: Rückgängig: Abschluss zurückgenommen`);
+      persist(now);
+    }, { einsatzId, buId });
     r.done = true;
     r.doneAt = Date.now();
     log(e, `BÜ km ${s.km} abgeschlossen (${r.uhrzeit})${noPhoto.length ? ' – ohne Foto: ' + noPhoto.join(', ') : ''}`);
@@ -735,7 +979,7 @@
   function reason(title) {
     return new Promise(resolve => {
       const box = openModal(`<h2>${esc(title)}</h2><label>Grund der Korrektur<textarea id="mText" rows="3"></textarea></label>
-        <button class="primary wide huge" id="mOk">Speichern</button><button class="wide" id="mNo">Abbrechen</button>`);
+        <button class="primary wide huge" id="mOk">Speichern</button><button class="wide" id="mNo">Abbrechen</button>`, '#mNo');
       box.querySelector('#mOk').onclick = () => {
         const t = box.querySelector('#mText').value.trim();
         if (!t) return box.querySelector('#mText').focus();
@@ -764,6 +1008,8 @@
     old.history.push({ at: Date.now(), text });
     log(S.e, `BÜ km ${s.km} – ${text}`);
     S.draft = null;
+    /* Eine begründete Korrektur wird nicht still zurückgenommen. */
+    dropUndo(u => u.einsatzId === S.e.id && u.buId === s.id && u.kind === 'data');
     persist();
     render();
     toast('Korrektur gespeichert.');
@@ -778,6 +1024,7 @@
     r.history.push({ at: Date.now(), text: 'Wieder geöffnet: ' + why });
     log(S.e, `BÜ km ${s.km} wieder geöffnet: ${why}`);
     S.draft = null;
+    dropUndo(u => u.einsatzId === S.e.id && u.buId === s.id && u.kind === 'data');
     persist();
     render();
   }
@@ -793,8 +1040,8 @@
 
   /* ---------- Fotos ---------- */
 
-  function pickPhoto(kind, camera) {
-    S.photoCtx = { einsatzId: S.e.id, buId: stop().id, kind, camera };
+  function pickPhoto(kind, camera, einsatz = S.e, bu = stop()) {
+    S.photoCtx = { einsatzId: einsatz.id, buId: bu.id, kind, camera };
     const input = $(camera ? 'cameraInput' : 'libraryInput');
     input.value = '';
     S.picking = true;
@@ -809,6 +1056,53 @@
   }
   const nextSeq = (buId, kind) => Math.max(0, ...photosOf(buId, kind, true).map(p => p.seq)) + 1;
 
+  async function sha(buffer) {
+    if (!window.crypto?.subtle) return '';
+    const h = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(h), x => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  /* Passt das Foto zu diesem BÜ? Nur Hinweise – gespeichert bleibt es in jedem Fall. */
+  function photoWarnings(e, p, all = S.photos) {
+    const i = e.stops.findIndex(s => s.id === p.buId);
+    if (i < 0) return [];
+    const stops = e.stops.map(s => withGeo(s, e));
+    const out = [];
+    const check = G.photoCheck(p.gps, G.refStop(stops[i]));
+    if (check.state === 'weit') out.push('GPS: ' + check.text);
+    const best = G.nearestStop(p.gps, stops);
+    if (best && best.index !== i && best.dist <= G.FAR_M && !(p.gps.acc > G.ACC_MAX_M) && ['weit', 'ohneBue'].includes(check.state)) {
+      out.push(`Der Standort passt eher zu BÜ ${C.pad(best.index + 1)} (km ${stops[best.index].km}, ${best.dist} m).`);
+    }
+    if (p.takenAt && !/Dateizeitstempel|unbekannt/.test(p.takenSource || '')) {
+      const day = C.isoDate(new Date(p.takenAt));
+      if (Math.abs(new Date(day) - new Date(e.datum)) / 864e5 > 1) out.push(`Aufnahmedatum ${C.deDate(day)} passt nicht zum Einsatzdatum ${C.deDate(e.datum)}.`);
+    }
+    if (p.hash) {
+      const twin = all.find(x => x.id !== p.id && !x.removedAt && x.hash === p.hash && (x.einsatzId !== p.einsatzId || x.buId !== p.buId));
+      const other = twin && byId(twin.einsatzId);
+      if (other) out.push(`Dieselbe Bilddatei ist auch gespeichert bei: ${buText(other, twin.buId)} (${C.deDate(other.datum)}).`);
+    }
+    return out;
+  }
+
+  /* Nach dem Speichern einer ausgewählten oder aufgenommenen Datei auf Verwechslungen prüfen. */
+  async function checkAdded(e, added) {
+    const all = await S.db.all('photos');
+    const sizes = new Set(added.map(p => p.size));
+    for (const x of all) {
+      if (!x.hash && sizes.has(x.size)) x.hash = await sha(await x.blob.arrayBuffer());
+    }
+    const flagged = added.map(p => ({ p, w: photoWarnings(e, p, all) })).filter(x => x.w.length);
+    if (!flagged.length) return;
+    const s = e.stops.find(x => x.id === added[0].buId);
+    const text = flagged.map(x => x.w.join('\n')).join('\n');
+    if (await ask('⚠ Richtiger Bahnübergang?', `Gespeichert bei ${buText(e, s.id)}.\n\n${text}`, 'Foto behalten', 'Foto nicht verwenden', 'warnbtn')) return;
+    for (const { p } of flagged) await setPhoto(e.id, p.id, { removedAt: Date.now() }, 'Foto entfernt (Warnung zum Bahnübergang): ' + p.name);
+    await refresh();
+    toast('Foto aus der Dokumentation genommen. Es bleibt gespeichert.');
+  }
+
   async function addPhotos(files) {
     const ctx = S.photoCtx;
     if (!ctx || !files.length) return;
@@ -816,20 +1110,24 @@
     if (!e) return;
     S.busy++;
     const wait = alertBar('Foto wird gespeichert …', 'note');
-    let ok = 0;
+    const added = [];
     try {
       for (const f of files) {
         const buffer = await f.arrayBuffer();
         if (!buffer.byteLength) throw new Error('Leere Datei');
         const type = f.type || 'image/jpeg';
         const exif = C.exifDate(buffer);
+        /* Als Kameraaufnahme zählt nur eine gerade entstandene Datei
+           (am Rechner öffnet „Kamera“ eine Dateiauswahl). */
+        const recent = t => Math.abs(Date.now() - t) < 15 * 60000;
+        const fresh = ctx.camera && (exif ? recent(exif) : !f.lastModified || recent(f.lastModified));
         const p = {
           id: C.uid('foto'), einsatzId: ctx.einsatzId, buId: ctx.buId, kind: ctx.kind,
           type, ext: EXT[type] || (f.name.split('.').pop() || 'jpg').replace(/\W/g, '').toLowerCase(),
-          size: buffer.byteLength, blob: new Blob([buffer], { type }),
-          takenAt: exif || (ctx.camera ? Date.now() : f.lastModified || null),
-          takenSource: exif ? 'Aufnahmezeit laut Foto (EXIF)' : ctx.camera ? 'Zeitpunkt der Kameraaufnahme in der App' : f.lastModified ? 'Dateizeitstempel (nicht gesichert)' : 'unbekannt',
-          addedAt: Date.now(), origin: ctx.camera ? 'Kamera' : 'Auswahl', removedAt: null, gps: null,
+          size: buffer.byteLength, blob: new Blob([buffer], { type }), hash: await sha(buffer),
+          takenAt: exif || (fresh ? Date.now() : f.lastModified || null),
+          takenSource: exif ? 'Aufnahmezeit laut Foto (EXIF)' : fresh ? 'Zeitpunkt der Kameraaufnahme in der App' : f.lastModified ? 'Dateizeitstempel (nicht gesichert)' : 'unbekannt',
+          addedAt: Date.now(), origin: fresh ? 'Kamera' : 'Auswahl', removedAt: null, gps: null,
         };
         const found = C.exifGps(buffer);
         if (found) p.gps = { ...found, source: 'Foto' };
@@ -839,18 +1137,34 @@
         p.name = nameFor(p, e);
         await S.db.put('photos', p);
         if (same) S.photos.push(p);
-        ok++;
-        if (ctx.camera && !p.gps) locate(p.id);
+        added.push(p);
+        if (fresh && !p.gps) locate(p.id);
+        /* Beschriftetes JPEG gleich im Hintergrund erzeugen. */
+        FotoDoc.cached(e, p).catch(err => console.warn('JPEG noch nicht erzeugt', err));
       }
-      toast(ok === 1 ? `${ctx.kind}-Foto gespeichert.` : `${ok} Fotos gespeichert.`);
+      toast(added.length === 1 ? `${ctx.kind}-Foto gespeichert.` : `${added.length} Fotos gespeichert.`);
     } catch (err) {
       console.error(err);
-      alertBar(`Foto NICHT gespeichert (${ok} von ${files.length} gespeichert). Bitte mit der Kamera-App fotografieren und erneut versuchen. ${err?.message || ''}`);
+      alertBar(`Foto NICHT gespeichert (${added.length} von ${files.length} gespeichert). Bitte mit der Kamera-App fotografieren und erneut versuchen. ${err?.message || ''}`);
     } finally {
       S.busy--;
       wait.remove();
-      if (S.view === 'work') render();
     }
+    if (!added.length) return;
+    const where = buText(e, ctx.buId);
+    const rec = e.records[ctx.buId];
+    if (rec?.done) {
+      const text = `${ctx.kind}-Foto nach Abschluss hinzugefügt (${added.length})`;
+      rec.history.push({ at: Date.now(), text });
+      log(e, `${where}: ${text}`);
+      persist(e);
+    }
+    const ids = added.map(p => p.id);
+    pushUndo(`${added.length === 1 ? `${ctx.kind}-Foto` : added.length + ' Fotos'} hinzugefügt (${where})`, async () => {
+      for (const id of ids) await setPhoto(e.id, id, { removedAt: Date.now() }, 'Rückgängig: Foto aus der Dokumentation genommen');
+    }, { einsatzId: e.id, buId: ctx.buId });
+    if (S.view === 'work' || S.view === 'export') await refresh();
+    await checkAdded(e, added).catch(err => console.warn('Prüfung nicht möglich', err));
   }
 
   /* Läuft nach dem Speichern im Hintergrund; ohne Freigabe oder Ortung bleibt GPS leer. */
@@ -865,10 +1179,16 @@
         if (!p) return;
         p.gps = gps;
         await S.db.put('photos', p);
+        const e = byId(p.einsatzId);
+        if (e) {
+          const w = photoWarnings(e, p).filter(x => /GPS|Standort/.test(x));
+          if (w.length) alertBar(`⚠ Foto bei ${buText(e, p.buId)}: ${w.join(' ')} Richtiger BÜ?`);
+          FotoDoc.cached(e, p).catch(() => {});
+        }
         /* Nur die Prüfzeile erneuern, damit Eingaben nicht unterbrochen werden. */
         if (S.view === 'work' && S.tab === 'arbeit' && stop().id === p.buId && $('gps-' + p.kind)) {
           $('gps-' + p.kind).innerHTML = gpsSummary(p.kind, stop());
-        }
+        } else if (S.view === 'export' && S.ex?.id === p.einsatzId && $('modal').hidden) await refresh();
       } catch (err) { console.warn('GPS nicht gespeichert', err); }
     }, () => {}, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
   }
@@ -889,12 +1209,12 @@
     try {
       const files = [];
       for (const p of list) {
-        const l = await FotoDoc.label(S.e, p);
-        files.push(new File([l.blob], l.name, { type: 'image/jpeg' }));
+        const l = await FotoDoc.cached(S.e, p);
+        files.push(new File([l.blob], C.exportName(S.e, p, S.einsaetze), { type: 'image/jpeg' }));
       }
       const url = URL.createObjectURL(files[0]);
       const box = openModal(`<h2>Beschriftete Kopien (${files.length})</h2><img class="big" id="lImg" src="${url}" alt="Beschriftete Kopie">
-        <button class="primary wide huge" id="lShare">Teilen / sichern</button><button class="wide" id="lClose">Schließen</button>`);
+        <button class="primary wide huge" id="lShare">Teilen / sichern</button><button class="wide" id="lClose">Schließen</button>`, '#lClose');
       box.querySelector('#lShare').onclick = () => shareFiles(files);
       box.querySelector('#lClose').onclick = () => { URL.revokeObjectURL(url); closeModal(); };
     } catch (err) { alertBar('Beschriftung fehlgeschlagen: ' + err.message); }
@@ -924,9 +1244,12 @@
 
   async function updatePhoto(p, patch, text) {
     const next = { ...p, ...patch };
+    const old = Object.fromEntries(Object.keys(patch).map(k => [k, p[k]]));
     try { await S.db.put('photos', next); }
     catch (err) { return alertBar('Änderung am Foto nicht gespeichert: ' + err.message); }
     Object.assign(p, patch);
+    const einsatzId = p.einsatzId, id = p.id;
+    pushUndo(text, () => setPhoto(einsatzId, id, old, 'Rückgängig: ' + text), { einsatzId, buId: p.buId });
     log(S.e, text);
     persist();
     render();
@@ -947,7 +1270,7 @@
       ${p.removedAt ? '' : '<button class="wide" id="pLabel">Beschriftete Kopie</button>'}
       ${closed() ? '' : `${p.removedAt ? '<button class="wide" id="pRestore">Wiederherstellen</button>'
         : `<button class="wide" id="pMove">Ist ein ${other}-Foto</button><button class="danger wide" id="pDel">Entfernen</button>`}`}
-      <button class="wide" id="pClose">Schließen</button>`);
+      <button class="wide" id="pClose">Schließen</button>`, '#pClose');
     const done = () => { URL.revokeObjectURL(url); closeModal(); };
     box.querySelector('#pClose').onclick = done;
     box.querySelector('#pShare').onclick = () => shareFiles([new File([p.blob], p.name, { type: p.type })]);
@@ -996,7 +1319,7 @@
     const box = openModal(`<h2>${esc(title)}</h2><p><b>${esc(file.name)}</b><br><small>${(file.size / 1048576).toFixed(2)} MB</small></p>
       ${share ? '<button class="primary wide huge" id="fShare">Teilen / In Dateien sichern</button>' : ''}
       <button class="${share ? '' : 'primary huge'} wide" id="fLoad">Herunterladen</button>
-      ${body}<button class="wide" id="fClose">Schließen</button>`);
+      ${body}<button class="wide" id="fClose">Schließen</button>`, '#fClose');
     box.querySelector('#fShare')?.addEventListener('click', () => shareFiles([file]));
     box.querySelector('#fLoad').onclick = () => download(file);
     box.querySelector('#fClose').onclick = closeModal;
@@ -1040,7 +1363,7 @@
         entries.push({ name: path, blob: p.blob });
         if (!p.removedAt) {
           try {
-            const l = await FotoDoc.label(e, p);
+            const l = await FotoDoc.label(e, p, { strict: true, name: C.exportName(e, p, S.einsaetze) });
             labelled.set(p.id, l);
             entries.push({ name: `Beschriftet/${folderFor(e, p.buId)}/${l.name}`, blob: l.blob });
           } catch (err) { console.error(err); unlabelled++; }
@@ -1081,6 +1404,7 @@
     const c = C.counts(S.e);
     if (!await ask('Einsatz beenden?', `${c.done} von ${c.total} BÜ abgeschlossen.${S.e.signature ? '' : '\nNoch keine Unterschrift.'}\nDer Einsatz bleibt im Archiv.`, 'Einsatz beenden', 'Abbrechen', 'good')) return;
     S.e.status = 'beendet';
+    dropUndo(u => u.einsatzId === S.e.id && u.kind !== 'aep');
     log(S.e, `Einsatz beendet (${c.done}/${c.total})`);
     persist();
     S.activeId = null;
@@ -1103,7 +1427,8 @@
   function tours() {
     $('view').innerHTML = `<section><h2>Touren &amp; Stammdaten</h2>
       <p class="muted">${TEST ? 'Stammdaten des Testmodus.' : 'Stammdaten des Einsatzmodus.'} Laufende und alte Einsätze werden durch Änderungen nicht verändert.</p>
-      <label class="filebtn primary wide huge">Excel / Stammdaten / Tour importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>
+      <label class="filebtn primary wide huge">Datei laden / Importieren<input type="file" data-c="import" accept=".json,.xlsx"></label>
+      <small>Excel, Stammdaten, Tourpaket oder Koordinatendatei.</small>
       <div class="row"><button data-a="tourNew">＋ Neue Tour</button><button data-a="exportMaster" ${S.tours.length ? '' : 'disabled'}>Stammdaten exportieren</button></div>
       ${S.tours.map(t => `<button class="item" data-a="tourEdit" data-nr="${esc(t.nr)}"><b>Tour ${esc(t.nr)}</b> · ${esc(t.name)}<br><small>${t.stops.length} BÜ · Strecke ${esc([...new Set(t.stops.map(s => s.strecke))].join(', '))}</small></button>`).join('')}
     </section>`;
@@ -1113,7 +1438,8 @@
     const t = S.tourEdit;
     const field = (id, label, value, extra = '') => `<label>${label}<input id="${id}" value="${esc(value)}" ${extra}></label>`;
     $('view').innerHTML = `<section><h2>${t.isNew ? 'Neue Tour' : 'Tour ' + esc(t.nr)}</h2>
-      ${t.isNew ? '' : '<button class="primary wide" data-a="shareTour">Tour teilen / exportieren</button>'}
+      <button class="primary wide" data-a="tourSave">Speichern</button>
+      ${t.isNew ? '' : '<button class="wide" data-a="shareTour">Tour teilen / exportieren</button>'}
       ${field('tNr', 'Tournummer', t.nr, t.isNew ? 'inputmode="numeric"' : 'disabled')}
       ${field('tName', 'Name / Ort', t.name)}
       ${field('tSammel', 'Sammelstelle / BÜ-Tour (Beauftragung)', t.sammelstelle)}
@@ -1139,6 +1465,8 @@
     <button class="primary wide huge" data-a="tourSave">Tour speichern</button>
     <button class="wide" data-a="view" data-v="tours">Abbrechen</button>
     ${t.isNew ? '' : '<button class="danger wide" data-a="tourDelete">Tour löschen</button>'}`;
+    readTourFields();
+    if (S.tourSnap === null) S.tourSnap = JSON.stringify(t);
     showDbState();
   }
 
@@ -1201,9 +1529,10 @@
     const box = openModal(`<h2>DB-Abgleich Tour ${esc(t.nr)}</h2>${rows}
       ${offen ? `<label class="check"><input type="checkbox" id="mSure"><span>Ich habe die ausgewählten Orte auf der Karte geprüft – als <b>bestätigt</b> speichern</span></label>
         <button class="primary wide huge" id="mOk">Ausgewählte übernehmen</button>` : '<div class="note">Keine neuen Vorschläge.</div>'}
-      <button class="wide" id="mNo">Schließen</button>`);
+      <button class="wide" id="mNo">Schließen</button>`, '#mNo');
     box.querySelector('#mNo').onclick = closeModal;
     box.querySelector('#mOk')?.addEventListener('click', () => {
+      editorUndo('DB-Koordinaten übernommen');
       const sure = box.querySelector('#mSure').checked;
       let n = 0;
       box.querySelectorAll('.mPick:checked').forEach(el => {
@@ -1250,8 +1579,13 @@
         ${g.sperre ? '<div class="note">Navigation ist gesperrt, bis eine BÜ-Koordinate bestätigt oder eine Zufahrt vor Ort bestätigt ist.</div>' : ''}
       </details>
       <button class="primary wide huge" id="bOk">Übernehmen</button><button class="wide" id="bNo">Abbrechen</button>
-      ${i >= 0 ? '<button class="danger wide" id="bDel">BÜ aus der Tour löschen</button>' : ''}`);
-    box.querySelector('#bNo').onclick = closeModal;
+      ${i >= 0 ? '<button class="danger wide" id="bDel">BÜ aus der Tour löschen</button>' : ''}`, '#bNo');
+    const values = () => JSON.stringify(Array.from(box.querySelectorAll('input'), el => el.type === 'checkbox' ? el.checked : el.value));
+    const before = values();
+    box.querySelector('#bNo').onclick = () => {
+      if (values() !== before && !confirm('Ungespeicherte Änderungen an diesem BÜ verwerfen?')) return;
+      closeModal();
+    };
     box.querySelector('#bOk').onclick = () => {
       const get = id => box.querySelector('#' + id).value.trim();
       const num = v => v === '' ? null : Number(v.replace(',', '.'));
@@ -1268,13 +1602,15 @@
       } else if (geo) neu.geo = geo;
       else delete neu.geo;
       if (t.stops.some((x, j) => j !== i && C.buKey(x) === C.buKey(neu))) return alert('Dieser Bahnübergang (Strecke + km) ist in der Tour schon vorhanden.');
-      if (i >= 0) t.stops[i] = neu; else t.stops.push({ ...neu, id: C.uid('bu') });
+      editorUndo(i >= 0 ? 'BÜ geändert' : 'BÜ hinzugefügt');
+      if (i >= 0) S.tourEdit.stops[i] = neu; else t.stops.push({ ...neu, id: C.uid('bu') });
       closeModal();
       render();
     };
     box.querySelector('#bDel')?.addEventListener('click', () => {
       if (!confirm('Bahnübergang aus den Stammdaten löschen?')) return;
-      t.stops.splice(i, 1);
+      editorUndo('BÜ aus der Tour entfernt');
+      S.tourEdit.stops.splice(i, 1);
       closeModal();
       render();
     });
@@ -1320,12 +1656,15 @@
     const t = S.tourEdit;
     if (!t.nr) return info('Tournummer fehlt', 'Bitte eine Tournummer angeben.');
     if (t.isNew && S.tours.some(x => x.nr === t.nr)) return info('Schon vorhanden', `Tour ${t.nr} existiert bereits.`);
-    const { isNew, ...data } = t;
+    const { isNew, ...data } = clone(t);
     data.sammelstelle ||= `Tour ${t.nr}${t.name ? ', ' + t.name : ''}`;
+    const before = await S.db.get('tours', data.nr);
     try { await S.db.put('tours', data); }
     catch (err) { return alertBar('Tour nicht gespeichert: ' + err.message); }
     await loadTours();
+    S.tourSnap = JSON.stringify(S.tourEdit);
     go('tours');
+    undoTour(data.nr, before, `Tour ${data.nr} gespeichert`);
     toast('Tour gespeichert.');
   }
 
@@ -1368,7 +1707,7 @@
         <label class="check"><input type="checkbox" id="iOver">Geänderte Angaben aus der Datei übernehmen</label>` : ''}
       ${warnings.length ? `<details><summary>Hinweise (${warnings.length})</summary>${warnings.map(w => `<p><small>${esc(w)}</small></p>`).join('')}</details>` : ''}
       <label class="check"><input type="checkbox" id="iBoth" checked>Stammdaten in Test- und Einsatzmodus laden</label>
-      <button class="primary wide huge" id="iOk">Importieren</button><button class="wide" id="iNo">Abbrechen</button>`);
+      <button class="primary wide huge" id="iOk">Importieren</button><button class="wide" id="iNo">Abbrechen</button>`, '#iNo');
     box.querySelector('#iNo').onclick = closeModal;
     box.querySelector('#iOk').onclick = async () => {
       const over = !!box.querySelector('#iOver')?.checked;
@@ -1379,8 +1718,11 @@
       try {
         const targets = [S.db];
         if (both) targets.push(await DB.open(TEST ? 'einsatz' : 'test'));
+        const snapshots = [];
         for (const db of targets) {
-          const merged = C.mergeTours(await db.all('tours'), incoming, over).tours;
+          const previous = await db.all('tours');
+          snapshots.push([db, previous]);
+          const merged = C.mergeTours(previous, incoming, over).tours;
           /* Leere Felder vorhandener Touren aus der Datei ergänzen. */
           for (const t of merged) {
             const src = incoming.find(x => x.nr === t.nr);
@@ -1397,6 +1739,7 @@
         if (logo && !(isPackage && S.logo)) S.logo = logo;
         await loadTours();
         closeModal();
+        undoImport(snapshots, `Import von ${incoming.length} Tour(en)`);
         render(true);
         toast(`Import abgeschlossen: ${S.tours.length} Touren vorhanden.`);
       } catch (err) { closeModal(); alertBar('Import fehlgeschlagen: ' + err.message); }
@@ -1414,7 +1757,7 @@
       ${preview.fehlend.length ? `<div class="note">Nicht in den Stammdaten dieses Modus (${preview.fehlend.length}): ${esc(preview.fehlend.slice(0, 30).join(' · '))}</div>` : ''}
       ${preview.abweichend ? '<label class="check"><input type="checkbox" id="iOver">Abweichende Koordinaten aus der Datei übernehmen</label>' : ''}
       <label class="check"><input type="checkbox" id="iBoth" checked>In Test- und Einsatzmodus laden</label>
-      <button class="primary wide huge" id="iOk">Koordinaten übernehmen</button><button class="wide" id="iNo">Abbrechen</button>`);
+      <button class="primary wide huge" id="iOk">Koordinaten übernehmen</button><button class="wide" id="iNo">Abbrechen</button>`, '#iNo');
     box.querySelector('#iNo').onclick = closeModal;
     box.querySelector('#iOk').onclick = async () => {
       const over = !!box.querySelector('#iOver')?.checked;
@@ -1424,13 +1767,17 @@
         const targets = [S.db];
         if (both) targets.push(await DB.open(TEST ? 'einsatz' : 'test'));
         const done = [];
+        const snapshots = [];
         for (const db of targets) {
-          const res = G.applyPackage(await db.all('tours'), incoming, over);
+          const previous = await db.all('tours');
+          snapshots.push([db, previous]);
+          const res = G.applyPackage(clone(previous), incoming, over);
           for (const nr of res.report.touren) await db.put('tours', res.tours.find(t => String(t.nr) === nr));
           done.push(res.report);
         }
         await loadTours();
         closeModal();
+        if (done.some(x => x.touren.length)) undoImport(snapshots, 'Import der Koordinaten');
         render(true);
         const r = done[0];
         info('Koordinaten übernommen', `${r.neu} neu, ${over ? r.abweichend : 0} ersetzt, ${r.fehlend.length} ohne passenden BÜ.`
@@ -1453,8 +1800,8 @@
       <button class="primary wide huge" data-a="makeBackup">Sicherung erstellen</button>
       <h3>Wiederherstellen</h3>
       <p class="muted">Vorhandene Daten werden nicht gelöscht. Fehlendes wird ergänzt; bei gleichen Einsätzen gewinnt der neuere Stand.</p>
-      <label class="filebtn wide">Sicherungsdatei wählen<input type="file" data-c="restore" accept=".zip"></label></section>
-      <button class="wide" data-a="view" data-v="home">Zurück</button>`;
+      <label class="filebtn wide">Datei laden / Importieren (Sicherung)<input type="file" data-c="restore" accept=".zip"></label></section>
+      <button class="wide" data-a="back">‹ Zurück</button>`;
   }
 
   async function makeBackup() {
@@ -1506,6 +1853,7 @@
       if (!S.logo && data.logo) { S.logo = data.logo; await setMeta('logo', data.logo); }
       if (!Object.keys(S.defaults).length && data.defaults) { S.defaults = data.defaults; await setMeta('defaults', data.defaults); }
       localStorage.removeItem(JOURNAL);
+      S.undo = [];
       await loadTours();
       S.einsaetze = await S.db.all('einsaetze');
       go('home');
@@ -1529,8 +1877,9 @@
         <p>Foto-Prüfung gegen die BÜ-Koordinate: auffällig ab ${G.FAR_M} m; bei GPS ungenauer als ${G.ACC_MAX_M} m keine Aussage.</p>
         <p class="muted">„Am Schreibtisch geprüft“ heißt: Karten- und Luftbildprüfung, keine Zusage über Zufahrts- oder Halterechte. Daten: DB InfraGO (CC BY 4.0), © OpenStreetMap-Mitwirkende (ODbL), Geobasis NRW.</p></section>
       <section><h2>Wichtig</h2><p>Fotos aus der App-Kamera liegen <b>nur in dieser App</b>, nicht in „Fotos“. Nach jeder Schicht ZIP exportieren. Die App nicht vom Home-Bildschirm löschen, solange Daten darin sind.</p>
-        <p>${SAFETY}</p><p class="muted">Version ${VERSION}. Keine Übertragung an Server oder DB-Systeme. Google Maps/Apple Karten erhalten beim Öffnen nur das Fahrziel.</p></section>
-      <button class="wide" data-a="view" data-v="home">Zurück</button>`;
+        <p>${SAFETY}</p><p class="muted">Version ${VERSION}. Keine Übertragung an Server oder DB-Systeme. „AEP-W2 öffnen“ ruft nur die DB-Seite auf; Zugangsdaten bleiben dort. Google Maps/Apple Karten erhalten beim Öffnen nur das Fahrziel.</p></section>
+      <button class="primary wide" data-a="saveSettings">Speichern</button>
+      <button class="wide" data-a="back">‹ Zurück</button>`;
     try {
       const est = await navigator.storage.estimate();
       const kept = await navigator.storage.persisted();
@@ -1541,20 +1890,76 @@
 
   /* ---------- Ereignisse ---------- */
 
+  const blankTour = () => ({ isNew: true, nr: '', name: '', sammelstelle: '', raeumfirma: S.defaults.raeumfirma || '', aimNetz: '', netzbezirk: '', auftragsnummer: '', auftraege: {}, fdl: [], stops: [] });
+
+  /* Rückgängig in der Tourbearbeitung betrifft nur die BÜ-Liste; Eingabefelder bleiben stehen. */
+  function editorUndo(label) {
+    readTourFields();
+    const stops = clone(S.tourEdit.stops);
+    pushUndo(`${label} (Tour ${S.tourEdit.nr || 'neu'})`, () => { readTourFields(); S.tourEdit.stops = stops; }, { kind: 'editor' });
+  }
+  function undoTour(nr, before, label) {
+    pushUndo(label, async () => {
+      if (before) await S.db.put('tours', before);
+      else await S.db.del('tours', nr);
+      await loadTours();
+    }, { kind: 'stamm' });
+  }
+  function undoImport(snapshots, label) {
+    pushUndo(label + ' (Stammdaten wie vorher)', async () => {
+      for (const [db, previous] of snapshots) await db.replaceTours(previous);
+      await loadTours();
+    }, { kind: 'stamm' });
+  }
+
+  async function confirmAep(e, s, on, photos) {
+    const live = photos.filter(p => p.buId === s.id && !p.removedAt);
+    const missing = ['Vorher', 'Nachher'].filter(k => !live.some(p => p.kind === k));
+    const ok = on
+      ? await ask('Übertragung bestätigen?', `${buText(e, s.id)}\nSind die Fotos wirklich in AEP-W2 angekommen? Die App kann das nicht prüfen.${missing.length ? `\n\nAchtung: In dieser App fehlt: ${missing.join(' und ')}.` : ''}${e.status === 'aktiv' ? '' : '\n\nDer Einsatz ist beendet – die Bestätigung wird protokolliert.'}`, 'Ja, wirklich übertragen', 'Abbrechen', 'good')
+      : await ask('Bestätigung zurücknehmen?', `${buText(e, s.id)}\nDie AEP-W2-Bestätigung wird zurückgenommen und protokolliert.`, 'Zurücknehmen');
+    if (!ok) return false;
+    undoRecord(e, s.id, ['aep', 'aepAt', 'aepPhotos'], on ? 'AEP-W2-Übertragung bestätigt' : 'AEP-W2-Bestätigung zurückgenommen', { kind: 'aep' });
+    const r = e.records[s.id] ||= emptyRecord();
+    r.aep = on;
+    r.aepAt = on ? Date.now() : null;
+    r.aepPhotos = on ? live.map(C.photoKey) : null;
+    if (S.draft && S.draft.buId === s.id) Object.assign(S.draft.rec, { aep: r.aep, aepAt: r.aepAt, aepPhotos: r.aepPhotos });
+    const text = `AEP-W2-Übermittlung ${on ? 'manuell bestätigt' : 'Bestätigung zurückgenommen'}`;
+    r.history.push({ at: Date.now(), text });
+    log(e, `BÜ km ${s.km}: ${text}`);
+    persist(e);
+    return true;
+  }
+
+  async function saveNow() {
+    if ($('rZeit') && !$('rZeit').disabled) onChange($('rZeit'));
+    const { done } = persist();
+    if (await done) toast('Gespeichert.');
+  }
+
   const actions = {
-    mode: el => switchMode(el.dataset.m),
+    mode: guarded(el => switchMode(el.dataset.m)),
     resetTest,
-    view: el => go(el.dataset.v),
+    view: guarded(el => go(el.dataset.v)),
+    back,
     new: () => { S.formEdit = false; go('form'); },
     editEinsatz: () => { S.formEdit = true; go('form'); },
-    backWork: () => { S.formEdit = false; go('work'); },
+    backWork: guarded(() => { S.formEdit = false; go('work'); }),
     open: el => openEinsatz(el.dataset.id),
-    fdlAdd: () => $('fdlList').insertAdjacentHTML('beforeend', fdlRow()),
-    fdlDel: el => el.closest('.fdl').remove(),
-    tab: el => { S.tab = el.dataset.t; S.draft = null; render(true); },
-    jump: el => setStop(+el.dataset.i),
-    step: el => setStop(S.e.currentIndex + +el.dataset.d * (S.e.richtung === 'rueck' ? -1 : 1)),
-    nextOpen: () => { const i = C.nextOpenIndex(S.e, S.e.currentIndex); if (i !== null) setStop(i); },
+    export: () => openExport(),
+    exHere: guarded(() => openExport(S.e.id, S.e.currentIndex)),
+    exTourHere: guarded(() => openExport(S.e.id)),
+    save: saveNow,
+    saveSettings: async () => {
+      await setMeta('settings', S.settings).then(() => toast('Einstellungen gespeichert.'), err => alertBar('Nicht gespeichert: ' + err.message));
+    },
+    fdlAdd: () => { $('fdlList').insertAdjacentHTML('beforeend', fdlRow()); S.formDirty = true; },
+    fdlDel: el => { el.closest('.fdl').remove(); S.formDirty = true; },
+    tab: guarded(el => setTab(el.dataset.t)),
+    jump: guarded(el => setStop(+el.dataset.i)),
+    step: guarded(el => setStop(S.e.currentIndex + +el.dataset.d * (S.e.richtung === 'rueck' ? -1 : 1))),
+    nextOpen: guarded(() => { const i = C.nextOpenIndex(S.e, S.e.currentIndex); if (i !== null) setStop(i); }),
     arrive,
     complete: (el, ev) => complete(ev),
     correct: () => { S.draft = { buId: stop().id, rec: clone(record(stop().id)) }; render(); },
@@ -1567,26 +1972,34 @@
     sharePhotos: () => shareFiles(photosOf(stop().id).map(p => new File([p.blob], p.name, { type: p.type }))),
     sigClear: async () => {
       if (!S.e.signature || !await ask('Unterschrift löschen?', 'Die gespeicherte Unterschrift wird entfernt.', 'Löschen', 'Abbrechen', 'danger')) return;
+      const id = S.e.id, signature = S.e.signature, signedAt = S.e.signedAt;
+      pushUndo('Unterschrift gelöscht', () => {
+        const e = byId(id);
+        Object.assign(e, { signature, signedAt });
+        log(e, 'Rückgängig: Unterschrift wiederhergestellt');
+        persist(e);
+      }, { einsatzId: id });
       S.e.signature = ''; S.e.signedAt = null; log(S.e, 'Unterschrift gelöscht'); persist(); render();
     },
     pdf: makePdf,
     photoPdf: makePhotoPdf,
     shareTour,
-    shareLabelled: () => shareLabelled(photosOf(stop().id)),
     gpsOn: gpsEnable,
     gpsOff: () => { localStorage.setItem('wdpro-gps', '0'); render(); },
     zip: makeZip,
     finish,
     reopen,
-    tourNew: () => { S.tourEdit = { isNew: true, nr: '', name: '', sammelstelle: '', raeumfirma: S.defaults.raeumfirma || '', aimNetz: '', netzbezirk: '', auftragsnummer: '', auftraege: {}, fdl: [], stops: [] }; go('tour'); },
-    tourEdit: el => { S.tourEdit = clone(S.tours.find(t => t.nr === el.dataset.nr)); go('tour'); },
+    tourNew: () => { S.tourEdit = blankTour(); S.tourSnap = null; go('tour'); },
+    tourEdit: el => { S.tourEdit = clone(S.tours.find(t => t.nr === el.dataset.nr)); S.tourSnap = null; go('tour'); },
     buEdit: el => buDialog(+el.dataset.i),
     buUp: el => moveBu(+el.dataset.i, -1),
     buDown: el => moveBu(+el.dataset.i, 1),
     tourSave,
     tourDelete: async () => {
       if (!await ask('Tour löschen?', `Tour ${S.tourEdit.nr} aus den Stammdaten entfernen? Vorhandene Einsätze bleiben erhalten.`, 'Tour löschen', 'Abbrechen', 'danger')) return;
-      await S.db.del('tours', S.tourEdit.nr); await loadTours(); go('tours');
+      const nr = S.tourEdit.nr, before = await S.db.get('tours', nr);
+      await S.db.del('tours', nr); await loadTours(); go('tours');
+      undoTour(nr, before, `Tour ${nr} gelöscht`);
     },
     exportMaster,
     makeBackup,
@@ -1594,9 +2007,9 @@
   };
 
   function moveBu(i, d) {
-    readTourFields();
+    if (i + d < 0 || i + d >= S.tourEdit.stops.length) return;
+    editorUndo('BÜ verschoben');
     const a = S.tourEdit.stops;
-    if (i + d < 0 || i + d >= a.length) return;
     [a[i], a[i + d]] = [a[i + d], a[i]];
     render();
   }
@@ -1614,6 +2027,7 @@
     } else if (c === 'act') {
       const r = shown();
       const f = el.dataset.f;
+      if (!S.draft) undoRecord(S.e, stop().id, ['geraeumt', 'gestreut', 'kontrolliert'], 'Tätigkeit geändert');
       r[f] = el.checked;
       if (el.checked) {
         if (f === 'kontrolliert') r.geraeumt = r.gestreut = false;
@@ -1623,21 +2037,24 @@
       render();
     } else if (c === 'when' || c === 'note') {
       const r = shown();
-      r.uhrzeit = $('rZeit').value;
-      r.datum = $('rDatum').value || (r.uhrzeit ? S.e.datum : '');
-      r.notiz = $('rNotiz').value;
+      const uhrzeit = $('rZeit').value;
+      const datum = $('rDatum').value || (uhrzeit ? S.e.datum : '');
+      const notiz = $('rNotiz').value;
+      if (uhrzeit === r.uhrzeit && datum === r.datum && notiz === r.notiz) return;
+      if (!S.draft) undoRecord(S.e, stop().id, ['uhrzeit', 'datum', 'notiz'], 'Eingabe geändert', { tag: `text:${S.e.id}:${stop().id}` });
+      Object.assign(r, { uhrzeit, datum, notiz });
       changed();
+      toolbar();
     } else if (c === 'aep') {
-      const r = record(stop().id);
-      r.aep = el.checked;
-      r.aepAt = el.checked ? Date.now() : null;
-      if (S.draft) { S.draft.rec.aep = r.aep; S.draft.rec.aepAt = r.aepAt; }
-      const text = `AEP-W2-Übermittlung ${el.checked ? 'manuell bestätigt' : 'Bestätigung zurückgenommen'}`;
-      r.history.push({ at: Date.now(), text });
-      log(S.e, `BÜ km ${stop().km}: ${text}`);
-      persist();
-      render();
+      confirmAep(S.e, stop(), el.checked, S.photos).then(() => render());
     } else if (c === 'check') {
+      const id = S.e.id, i = el.dataset.i, previous = !!S.e.checks[i];
+      pushUndo(`Prüfpunkt „${CHECKS[i]}“`, () => {
+        const e = byId(id);
+        e.checks[i] = previous;
+        log(e, `Rückgängig: Prüfpunkt „${CHECKS[i]}“`);
+        persist(e);
+      }, { einsatzId: id });
       S.e.checks[el.dataset.i] = el.checked;
       el.parentElement.classList.toggle('on', el.checked);
       persist();
@@ -1662,13 +2079,21 @@
     for (const id of ['cameraInput', 'libraryInput']) {
       $(id).addEventListener('change', ev => addPhotos(Array.from(ev.target.files)));
     }
-    $('homeBtn').onclick = () => { S.formEdit = false; go('home'); };
+    $('homeBtn').onclick = goHome;
+    $('backBtn').onclick = back;
+    $('undoBtn').onclick = undoLast;
+    $('reloadBtn').onclick = reloadScreen;
+    window.addEventListener('beforeunload', ev => {
+      if (S.leaving || !dirty()) return;
+      ev.preventDefault();
+      ev.returnValue = '';
+    });
     /* Rückkehr aus der Navigation: aktiven BÜ oben zeigen. */
-    const back = () => { if (!document.hidden && S.view === 'work' && S.tab === 'arbeit' && $('modal').hidden && !S.busy) window.scrollTo(0, 0); };
+    const atTop = () => { if (!document.hidden && S.view === 'work' && S.tab === 'arbeit' && $('modal').hidden && !S.busy) window.scrollTo(0, 0); };
     let away = false;
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) away = $('modal').hidden && S.view === 'work';
-      else if (away) { away = false; if (!S.picking) back(); S.picking = false; }
+      else if (away) { away = false; if (!S.picking) atTop(); S.picking = false; }
     });
   }
 
@@ -1685,7 +2110,13 @@
         if (!reg.waiting || !navigator.serviceWorker.controller || document.querySelector('[data-update]')) return;
         const bar = alertBar('Neue Version verfügbar – hier tippen zum Aktualisieren.', 'note');
         bar.dataset.update = '1';
-        bar.onclick = () => reg.waiting.postMessage('update');
+        bar.onclick = async ev => {
+          ev.stopImmediatePropagation();
+          if (!await mayLeave()) return;
+          await S.queue;
+          S.leaving = true;
+          reg.waiting.postMessage('update');
+        };
       };
       offer();
       reg.installing?.addEventListener('statechange', offer);
@@ -1721,6 +2152,12 @@
         }
       }
     } catch (err) { alertBar('Zwischenspeicher konnte nicht in die Datenbank übernommen werden. Bitte Datensicherung erstellen.'); }
+    FX = window.FotoExport({
+      S, $, esc, TEST, openModal, closeModal, fileDialog, toast, alertBar, canShare, download, blobUrl,
+      show, photoWarnings, confirmAep, refresh,
+      pick: (e, s, kind, camera) => pickPhoto(kind, camera, e, s),
+    });
+    for (const [name, fn] of Object.entries(FX.actions)) actions[name] = fn;
     bind();
     const active = S.einsaetze.find(x => x.id === S.activeId && x.status === 'aktiv');
     if (active) await openEinsatz(active.id);

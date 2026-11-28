@@ -278,7 +278,76 @@
     return { tours, report };
   }
 
+  /* ---------- AEP-W2: Dateinamen und Status ---------- */
+
+  /* „87,264“ → „087-264“. Unklare Schreibweisen bleiben wie eingegeben (nichts wird umgedeutet). */
+  function kmTag(km) {
+    const t = String(km ?? '').trim();
+    if (!t) return 'ohne';
+    if (!/^\d+([.,]\d{1,3})?$/.test(t)) return safeName(t.replace(/,/g, '-'));
+    const [a, b = ''] = t.replace(',', '.').split('.');
+    return `${a.padStart(3, '0')}-${b.padEnd(3, '0')}`;
+  }
+  function auftragTag(nr) {
+    const t = String(nr ?? '').trim();
+    if (!t) return 'ohneAuftrag';
+    const s = safeName(t);
+    return /^A-?\d/.test(s) ? s : 'A' + s;
+  }
+  /* Gleicher Tag, gleiche Tour, gleicher Auftrag (z. B. zweite Schicht): spätere Einsätze erhalten _E2, _E3 … */
+  function twinTag(e, einsaetze) {
+    const same = (einsaetze || []).filter(x => x.datum === e.datum && String(x.tourNr) === String(e.tourNr)
+      && auftragTag(x.auftragsnummer) === auftragTag(e.auftragsnummer))
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
+    const i = same.findIndex(x => x.id === e.id);
+    return i > 0 ? `_E${i + 1}` : '';
+  }
+  function exportBase(e, einsaetze) {
+    return `${e.mode === 'test' ? 'TEST_' : ''}${e.datum}_T${safeName(e.tourNr)}_${auftragTag(e.auftragsnummer)}${twinTag(e, einsaetze)}`;
+  }
+  function exportName(e, p, einsaetze) {
+    const i = e.stops.findIndex(s => s.id === p.buId);
+    return `${exportBase(e, einsaetze)}_BU${pad(i + 1)}_km${kmTag(e.stops[i]?.km)}_${p.kind.toUpperCase()}${p.seq > 1 ? '_' + p.seq : ''}.jpg`;
+  }
+
+  const photoKey = p => `${p.id}:${p.kind}`;
+
+  /* photos: alle Fotos dieses BÜ, auch entfernte. „Übertragen“ zählt nur nach Bestätigung durch den Benutzer
+     und nur, solange sich die Fotos seither nicht geändert haben. */
+  function buStatus(rec, photos) {
+    const live = photos.filter(p => !p.removedAt);
+    const vorher = live.filter(p => p.kind === 'Vorher').length;
+    const nachher = live.filter(p => p.kind === 'Nachher').length;
+    const confirmed = !!rec?.aep;
+    let changed = false;
+    if (confirmed) {
+      changed = rec.aepPhotos
+        ? live.map(photoKey).sort().join() !== [...rec.aepPhotos].sort().join()
+        : photos.some(p => (!p.removedAt && p.addedAt > rec.aepAt) || p.removedAt > rec.aepAt);
+    }
+    const complete = vorher > 0 && nachher > 0;
+    const transferred = confirmed && !changed;
+    return {
+      vorher, nachher, complete, changed, transferred,
+      ready: complete && !confirmed,
+      pending: !transferred && (complete || changed),
+    };
+  }
+
+  function tourStatus(e, photos) {
+    const out = { total: e.stops.length, complete: 0, missingBu: 0, missingPhotos: 0, pending: 0, transferred: 0 };
+    for (const s of e.stops) {
+      const st = buStatus(e.records[s.id], photos.filter(p => p.buId === s.id));
+      if (st.complete) out.complete++; else out.missingBu++;
+      out.missingPhotos += (st.vorher ? 0 : 1) + (st.nachher ? 0 : 1);
+      if (st.pending) out.pending++;
+      if (st.transferred) out.transferred++;
+    }
+    return out;
+  }
+
   const Core = {
+    kmTag, auftragTag, twinTag, exportBase, exportName, photoKey, buStatus, tourStatus,
     pad, isoDate, hhmm, deDate, deDateTime, uid, clean, kmNumber, buKey, parseBuText, city, buLine,
     navDestination, navUrl, telHref, nextOpenIndex, counts, validateRecord, safeName, photoName,
     exifDate, exifGps, tourPackage, mergeTours,

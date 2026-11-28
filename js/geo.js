@@ -149,6 +149,25 @@
     return out('ok', `Standort passt: ${where}, ${genau}.`);
   }
 
+  /* Vergleichsort eines BÜ: geprüfte BÜ-Koordinate, sonst die (unbestätigte) Koordinate der Stammdaten. */
+  function refStop(s) {
+    if (sanitize(s?.geo)?.bue) return s;
+    const p = point(s);
+    return p ? { ...s, geo: { bue: { ...p, status: 'unbestaetigt', source: 'Stammdaten' } } } : { ...s, geo: undefined };
+  }
+  function nearestStop(gps, stops) {
+    const p = point(gps);
+    if (!p) return null;
+    let best = null;
+    stops.forEach((s, index) => {
+      const ref = sanitize(refStop(s).geo)?.bue;
+      if (!ref) return;
+      const dist = Math.round(distanceM(p, ref));
+      if (!best || dist < best.dist) best = { index, dist };
+    });
+    return best;
+  }
+
   /* ---------- Abgleich mit DB InfraGO „M1 Bahnübergänge.csv“ ---------- */
 
   function csvLine(line) {
@@ -269,7 +288,7 @@
   }
 
   const Geo = {
-    FAR_M, ACC_MAX_M, KM_TOL, ALT_MIN_M, HINT_RECHT, HINT_STANDORT, point, sanitize, same, combine, navPlan, statusLabel, distanceM, photoCheck,
+    FAR_M, ACC_MAX_M, KM_TOL, ALT_MIN_M, HINT_RECHT, HINT_STANDORT, point, sanitize, same, combine, navPlan, statusLabel, distanceM, photoCheck, refStop, nearestStop,
     dbKm, parseDbCsv, matchDb, readPackage, applyPackage,
   };
   root.Geo = Geo;

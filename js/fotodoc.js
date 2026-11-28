@@ -1,4 +1,4 @@
-/* Beschriftete Fotokopien und Fotodokumentations-PDF. Originale werden nur gelesen. */
+/* Beschriftete JPEG-Kopien und Fotodokumentations-PDF. Originale werden nur gelesen. */
 (function () {
   'use strict';
   const C = window.Core;
@@ -10,23 +10,43 @@
     return `GPS: ${g.lat.toFixed(6)}, ${g.lon.toFixed(6)} (${g.source === 'Foto' ? 'laut Fotodatei' : 'Gerätestandort beim Speichern'}${acc})`;
   }
 
+  /* Nur für den Text im PDF – auf den JPEG-Dateien steht nie eine Uhrzeit. */
   function timeText(p) {
     if (!p.takenAt) return 'Aufnahme: Zeit unbekannt';
     const note = /Dateizeitstempel/.test(p.takenSource || '') ? ' (Dateizeit, nicht gesichert)' : '';
     return `Aufnahme: ${C.deDateTime(p.takenAt)} Uhr${note}`;
   }
 
-  function lines(e, p) {
+  /* Nur ein gesichertes Aufnahmedatum (Foto-Metadaten oder Kamera der App), nie die Dateizeit. */
+  function dateText(p) {
+    const unsure = !p.takenAt || /Dateizeitstempel|unbekannt/.test(p.takenSource || 'unbekannt');
+    return unsure ? 'nicht gesichert' : C.deDate(C.isoDate(new Date(p.takenAt)));
+  }
+
+  function content(e, p) {
     const i = e.stops.findIndex(s => s.id === p.buId);
     const s = e.stops[i] || {};
-    return [
-      `${p.kind.toUpperCase()} · Tour ${e.tourNr} · BÜ ${i + 1} von ${e.stops.length}${s.bez ? ' (' + s.bez + ')' : ''}${e.mode === 'test' ? ' · TEST' : ''}`,
-      `Auftragsnummer: ${e.auftragsnummer || '–'} · Vorarbeiter: ${e.vorarbeiter || '–'}`,
-      `Strecke ${s.strecke || '–'} · km ${s.km || '–'}`,
-      s.adresse || s.koordText || 'Keine Adresse hinterlegt',
-      timeText(p),
-      gpsText(p),
-    ];
+    const nr = C.pad(i + 1);
+    return {
+      test: e.mode === 'test',
+      kind: p.kind.toUpperCase(),
+      head: `BÜ ${nr} · km ${s.km || '–'}`,
+      body: [
+        `Aufnahmedatum: ${dateText(p)}`,
+        `Tour ${e.tourNr}${e.tourName ? ' – ' + e.tourName : ''}`,
+        `Auftragsnummer: ${e.auftragsnummer || 'nicht angegeben'}`,
+        `Strecke ${s.strecke || '–'} · BÜ ${nr} · km ${s.km || '–'}`,
+        s.adresse ? `Adresse: ${s.adresse}` : s.koordText ? `Standortangabe: ${s.koordText}` : 'Adresse: nicht hinterlegt',
+        gpsText(p),
+        `Vorarbeiter: ${e.vorarbeiter || 'nicht angegeben'}`,
+      ],
+    };
+  }
+
+  /* Der vollständige Text, der in die Pixel geschrieben wird. */
+  function lines(e, p) {
+    const c = content(e, p);
+    return [c.head, c.kind, ...(c.test ? ['TEST – KEIN OFFIZIELLER NACHWEIS'] : []), ...c.body];
   }
 
   function load(blob) {
@@ -39,46 +59,93 @@
     });
   }
 
-  /* Neue JPEG-Datei: Bild oben, Beschriftung in einem Balken darunter (verdeckt nichts). */
-  async function label(e, p) {
+  const MAX_EDGE = 2048, QUALITY = 0.88;
+
+  /* Neue JPEG-Datei: Kopfbalken ÜBER dem Bild, Angaben UNTER dem Bild (verdeckt nichts).
+     strict: Fehler statt Platzhalter, wenn das Bild nicht lesbar ist. */
+  async function label(e, p, opt = {}) {
     await Pdf.load();
     const im = await load(p.blob);
-    const k = im ? Math.min(1, 1600 / Math.max(im.naturalWidth, im.naturalHeight)) : 0;
+    if (!im && opt.strict) throw new Error('Das Bild kann auf diesem Gerät nicht gelesen werden (Format ' + p.type + ').');
+    const k = im ? Math.min(1, MAX_EDGE / Math.max(im.naturalWidth, im.naturalHeight)) : 0;
     const iw = im ? Math.round(im.naturalWidth * k) : 1200;
     const ih = im ? Math.round(im.naturalHeight * k) : 300;
     const width = Math.max(1200, iw);
+    const info = content(e, p);
     const c = document.createElement('canvas');
     const g = c.getContext('2d');
-    const font = bold => `${bold ? 'bold ' : ''}34px WDForm, Arial, sans-serif`;
-    c.width = width;
+    const font = (px, bold) => `${bold ? 'bold ' : ''}${px}px WDForm, Arial, sans-serif`;
+    const pad = Math.round(width * 0.018);
+    const small = Math.round(width * 0.031);
+    const step = Math.round(small * 1.32);
+    const topH = Math.round(width * 0.115);
+
     const rows = [];
-    lines(e, p).forEach((text, n) => {
-      g.font = font(n === 0);
+    const wrap = (text, bold, color) => {
+      g.font = font(small, bold);
       let row = '';
       for (const word of text.split(' ')) {
         const t = row ? row + ' ' + word : word;
-        if (!row || g.measureText(t).width <= width - 40) row = t;
-        else { rows.push([row, n === 0]); row = word; }
+        if (!row || g.measureText(t).width <= width - 2 * pad) row = t;
+        else { rows.push([row, bold, color]); row = word; }
       }
-      rows.push([row, n === 0]);
-    });
-    c.height = ih + rows.length * 44 + 28;
+      rows.push([row, bold, color]);
+    };
+    c.width = width;
+    if (info.test) wrap('TEST – KEIN OFFIZIELLER NACHWEIS', true, '#c00000');
+    info.body.forEach(text => wrap(text, false, '#000'));
+    c.height = topH + ih + rows.length * step + 2 * pad;
     g.fillStyle = '#fff';
     g.fillRect(0, 0, c.width, c.height);
-    if (im) g.drawImage(im, (width - iw) / 2, 0, iw, ih);
+
+    g.fillStyle = '#16334e';
+    g.fillRect(0, 0, width, topH);
+    g.textBaseline = 'middle';
+    let kindSize = Math.round(topH * 0.58);
+    g.font = font(kindSize, true);
+    const boxW = Math.ceil(g.measureText(info.kind).width) + 2 * pad;
+    g.fillStyle = info.kind === 'VORHER' ? '#ffc247' : '#8be0a8';
+    g.fillRect(width - boxW - pad, pad, boxW, topH - 2 * pad);
+    g.fillStyle = '#0b1a2b';
+    g.fillText(info.kind, width - boxW, topH / 2);
+    let headSize = kindSize;
+    for (g.font = font(headSize, true); headSize > 20 && g.measureText(info.head).width > width - boxW - 4 * pad; g.font = font(--headSize, true));
+    g.fillStyle = '#fff';
+    g.fillText(info.head, pad, topH / 2);
+    g.textBaseline = 'alphabetic';
+
+    if (im) g.drawImage(im, Math.round((width - iw) / 2), topH, iw, ih);
     else {
-      g.fillStyle = '#000'; g.font = font(true);
-      g.fillText('Bild nicht darstellbar – Original im ZIP: ' + p.name, 20, 150);
+      g.fillStyle = '#000'; g.font = font(small, true);
+      g.fillText('Bild nicht darstellbar – Original im ZIP: ' + p.name, pad, topH + 150);
     }
-    rows.forEach(([text, bold], n) => {
-      g.font = font(bold);
-      g.fillStyle = bold && e.mode === 'test' ? '#c00000' : '#000';
-      g.fillText(text, 20, ih + 46 + n * 44);
+    rows.forEach(([text, bold, color], n) => {
+      g.font = font(small, bold);
+      g.fillStyle = color;
+      g.fillText(text, pad, topH + ih + pad + small + n * step);
     });
-    const blob = await new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('Beschriftung fehlgeschlagen')), 'image/jpeg', 0.8));
-    const size = { w: c.width, h: c.height };
+    const blob = await new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('Beschriftung fehlgeschlagen')), 'image/jpeg', QUALITY));
+    const size = { w: c.width, h: c.height, top: topH, imageW: iw, imageH: ih };
     c.width = c.height = 0;
-    return { blob, name: p.name.replace(/\.[^.]+$/, '') + '_beschriftet.jpg', ...size };
+    return { blob, name: opt.name || p.name.replace(/\.[^.]+$/, '') + '_beschriftet.jpg', ...size };
+  }
+
+  /* Zwischenspeicher im Arbeitsspeicher: nacheinander erzeugen, bei geänderten Angaben neu. */
+  const cache = new Map();
+  let chain = Promise.resolve();
+  function cached(e, p) {
+    const key = JSON.stringify(content(e, p));
+    let hit = cache.get(p.id);
+    if (!hit || hit.key !== key) {
+      const job = chain.then(() => label(e, p, { strict: true }));
+      chain = job.catch(() => {});
+      hit = { key, job };
+      cache.delete(p.id);
+      cache.set(p.id, hit);
+      job.catch(() => { if (cache.get(p.id) === hit) cache.delete(p.id); });
+      while (cache.size > 120) cache.delete(cache.keys().next().value);
+    }
+    return hit.job;
   }
 
   const dataUrl = blob => new Promise((res, rej) => {
@@ -122,6 +189,7 @@
         const scale = Math.min(93 / l.w, 120 / l.h);
         doc.addImage(await dataUrl(l.blob), 'JPEG', x + (93 - l.w * scale) / 2, y, l.w * scale, l.h * scale, p.id, 'FAST');
         write(p.name, x, y + 124, 6.5);
+        write(timeText(p), x, y + 127, 6.5);
       }
     }
     const gaps = groups.map(g => ({ g, m: ['Vorher', 'Nachher'].filter(k => !g.list.some(p => p.kind === k)) })).filter(x => x.m.length);
@@ -135,5 +203,5 @@
     return { blob: doc.output('blob'), name: `${test ? 'TEST_' : ''}${e.datum}_Tour${C.safeName(e.tourNr)}_Fotodokumentation.pdf` };
   }
 
-  window.FotoDoc = { label, pdf, lines };
+  window.FotoDoc = { label, cached, pdf, lines };
 })();
